@@ -30,6 +30,8 @@ import {
   getWorkspaceContentSignature,
   getProjectContentSignature,
   subscribeToQuotaStatus,
+  getIsFirestoreQuotaExceeded,
+  retryCloudConnection,
   getFirestoreUpgradeUrl,
 } from './firebase';
 import {
@@ -47,6 +49,7 @@ import {
   OverallStaticTestSummary,
   DiagramCoverageStrategy,
   DiagramAnalysisSummary,
+  LLMProviderSettings,
 } from './types';
 import { exportTestCasesToExcel } from './utils/excelHelper';
 import { generateNextTestCaseId, sortTestCasesById, resequenceTestCaseIds, ensureUniqueRequirementIds } from './utils/idGenerator';
@@ -189,6 +192,49 @@ export default function App() {
   const [corporateRules, setCorporateRules] = useState<CorporateMemoryRule[]>(getSavedCorporateRules);
   const [jiraConfig, setJiraConfig] = useState<JiraConfig>(getGuestJiraConfig);
 
+  // LLM Provider Selection State (OpenRouter Default vs Parametric TT LLM)
+  const DEFAULT_LLM_SETTINGS: LLMProviderSettings = {
+    provider: 'openrouter',
+    ttLlm: {
+      endpointUrl: '',
+      modelName: '',
+      apiKey: '',
+      authHeaderName: 'Authorization',
+      authScheme: 'Bearer',
+      temperature: 0.2,
+      maxTokens: 3000,
+      timeoutMs: 30000,
+      supportsVision: false,
+      fallbackToDefault: false,
+      extraHeadersJson: '',
+    },
+  };
+
+  const getGuestLlmSettings = (): LLMProviderSettings => {
+    const saved = localStorage.getItem('tm_llm_config');
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        return {
+          provider: parsed?.provider === 'tt_llm' ? 'tt_llm' : 'openrouter',
+          ttLlm: { ...DEFAULT_LLM_SETTINGS.ttLlm, ...(parsed?.ttLlm || {}) },
+        };
+      } catch {}
+    }
+    return DEFAULT_LLM_SETTINGS;
+  };
+
+  const [llmSettings, setLlmSettings] = useState<LLMProviderSettings>(getGuestLlmSettings);
+
+  const handleSaveLlmSettings = (newSettings: LLMProviderSettings) => {
+    setLlmSettings(newSettings);
+    if (currentUser?.id) {
+      localStorage.setItem(`tm_llm_config_${currentUser.id}`, JSON.stringify(newSettings));
+    } else {
+      localStorage.setItem('tm_llm_config', JSON.stringify(newSettings));
+    }
+  };
+
   const handleAddCorporateRule = (newRule: Omit<CorporateMemoryRule, 'id' | 'createdAt'>) => {
     const created = addCorporateRule(newRule);
     setCorporateRules(getSavedCorporateRules());
@@ -294,6 +340,7 @@ export default function App() {
       setTestRuns(DEFAULT_TEST_RUNS);
       setRequirementText(SAMPLE_REQUIREMENT_DOCS[0].content);
       setJiraConfig(getGuestJiraConfig());
+      setLlmSettings(getGuestLlmSettings());
       return;
     }
 
@@ -302,8 +349,24 @@ export default function App() {
 
     const userCacheKey = `tm_workspace_${currentUser.id}`;
     const userJiraCacheKey = `tm_jira_config_${currentUser.id}`;
+    const userLlmCacheKey = `tm_llm_config_${currentUser.id}`;
 
-    // 1. First load Jira config from cache
+    // 1. First load Jira & LLM config from local cache
+    const cachedLlm = localStorage.getItem(userLlmCacheKey);
+    if (cachedLlm) {
+      try {
+        const parsedLlm = JSON.parse(cachedLlm);
+        setLlmSettings({
+          provider: parsedLlm?.provider === 'tt_llm' ? 'tt_llm' : 'openrouter',
+          ttLlm: { ...DEFAULT_LLM_SETTINGS.ttLlm, ...(parsedLlm?.ttLlm || {}) },
+        });
+      } catch {
+        setLlmSettings(getGuestLlmSettings());
+      }
+    } else {
+      setLlmSettings(getGuestLlmSettings());
+    }
+
     const cachedJira = localStorage.getItem(userJiraCacheKey);
     if (cachedJira) {
       try {
@@ -353,6 +416,9 @@ export default function App() {
         setGenerationStats(activeProj.generationStats || null);
         setRecommendations(activeProj.recommendations || []);
         setRequirementText(activeProj.requirementText || '');
+        setStaticTestReports(activeProj.staticTestReports || {});
+        setStaticTestSummary(activeProj.staticTestSummary || null);
+        setDiagramAnalysis(activeProj.diagramAnalysis || null);
       } else {
         // Fallback/Migration from single project schema to multi-project schema
         const migratedProj: Project = {
@@ -543,15 +609,15 @@ export default function App() {
       const existing = prevProjects.find((p) => p.id === activeProjectId);
       if (existing) {
         if (
-          existing.requirementText === requirementText &&
+          (existing.requirementText || '') === (requirementText || '') &&
           existing.requirements === requirements &&
           existing.testCases === testCases &&
           existing.testRuns === testRuns &&
-          existing.generationStats === generationStats &&
+          (existing.generationStats || null) === (generationStats || null) &&
           existing.recommendations === recommendations &&
-          existing.staticTestReports === staticTestReports &&
-          existing.staticTestSummary === staticTestSummary &&
-          existing.diagramAnalysis === diagramAnalysis
+          (existing.staticTestReports || staticTestReports) === staticTestReports &&
+          (existing.staticTestSummary || null) === (staticTestSummary || null) &&
+          (existing.diagramAnalysis || null) === (diagramAnalysis || null)
         ) {
           return prevProjects;
         }
@@ -766,15 +832,21 @@ export default function App() {
       return;
     }
 
-    // Skip redundant network writes if payload content has not changed
-    if (signature === lastSavedPayloadStrRef.current) {
+    // Skip redundant network writes if payload content has not changed or quota is exhausted
+    if (signature === lastSavedPayloadStrRef.current || getIsFirestoreQuotaExceeded()) {
       return;
     }
 
-    // Debounced save to Firebase Firestore
+    // Debounced save to Firebase Firestore (5s coalescing to preserve daily write quota)
+    // Persist compact cloud payload without duplicating active project fields at top level
     const timer = setTimeout(() => {
+      if (getIsFirestoreQuotaExceeded()) return;
       lastSavedPayloadStrRef.current = signature;
-      saveUserDataToCloud(currentUser.id, payload);
+      saveUserDataToCloud(currentUser.id, {
+        projects,
+        activeProjectId,
+        jiraConfig,
+      });
 
       // If active project is a shared project, also sync to sharedProjects
       const activeProj = projects.find((p) => p.id === activeProjectId);
@@ -791,7 +863,7 @@ export default function App() {
           staticTestSummary,
         });
       }
-    }, 2000);
+    }, 5000);
 
     return () => clearTimeout(timer);
   }, [
@@ -852,6 +924,7 @@ export default function App() {
             templateColumns: activeTemplate.columns,
             corporateRules: activeCorporateRules,
             config: effectiveConfig,
+            llmSettings,
           }),
         },
         'Test senaryoları üretilirken sunucu hatası oluştu.'
@@ -927,6 +1000,7 @@ export default function App() {
             templateColumns: activeTemplate.columns,
             corporateRules: activeCorporateRules,
             config: effectiveConfig,
+            llmSettings,
           }),
         },
         'Süreç diyagramı üzerinden test senaryoları üretilirken sunucu hatası oluştu.'
@@ -979,6 +1053,7 @@ export default function App() {
           body: JSON.stringify({
             requirementText: textToUse,
             language: generationConfig.language,
+            llmSettings,
           }),
         },
         'Gereksinim statik testi yapılırken sunucu hatası oluştu.'
@@ -1068,6 +1143,7 @@ export default function App() {
             existingTestCases: existing,
             promptInstruction,
             language: generationConfig.language,
+            llmSettings,
           }),
         },
         'Ek senaryolar üretilirken hata oluştu.'
@@ -1308,7 +1384,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0A0C10] text-slate-100 flex flex-col font-sans antialiased selection:bg-blue-600 selection:text-white">
       {/* Top Application Header */}
       <Header
-        onOpenSettingsModal={() => handleOpenSettings('memory')}
+        onOpenSettingsModal={() => handleOpenSettings('llm')}
         onOpenGuideModal={() => setIsGuideModalOpen(true)}
         onExportExcel={handleExportExcel}
         onReset={handleReset}
@@ -1334,7 +1410,15 @@ export default function App() {
               <strong>Bulut Veritabanı Günlük Yazma Kotası (Free Tier) Doldu:</strong> Tüm projeleriniz ve test senaryolarınız yerel tarayıcı hafızasında (Local Storage) güvenle korunmaktadır ve kesintisiz çalışmaya devam edebilirsiniz. Kotanız yarın sıfırlanacaktır.
             </span>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              onClick={() => {
+                retryCloudConnection().catch(() => {});
+              }}
+              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-200 font-semibold rounded text-[11px] transition-colors"
+            >
+              Bağlantıyı Yeniden Dene
+            </button>
             <a
               href={getFirestoreUpgradeUrl()}
               target="_blank"
@@ -1410,6 +1494,8 @@ export default function App() {
           diagramStrategy={diagramStrategy}
           onChangeDiagramStrategy={setDiagramStrategy}
           onGenerateFromDiagram={handleGenerateFromDiagram}
+          llmSettings={llmSettings}
+          onOpenLlmSettings={() => handleOpenSettings('llm')}
         />
 
         {/* Extracted Activity Diagram Path Traceability Summary */}
@@ -1729,6 +1815,8 @@ export default function App() {
         onSaveTemplate={(updated) => setActiveTemplate(updated)}
         jiraConfig={jiraConfig}
         onSaveJiraConfig={handleSaveJiraConfig}
+        llmSettings={llmSettings}
+        onSaveLlmSettings={handleSaveLlmSettings}
         currentUser={currentUser}
       />
 

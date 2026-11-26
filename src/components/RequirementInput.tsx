@@ -36,6 +36,7 @@ import {
   NON_FUNCTIONAL_TEST_TYPES,
   OverallStaticTestSummary,
   DiagramCoverageStrategy,
+  LLMProviderSettings,
 } from '../types';
 import { SAMPLE_REQUIREMENT_DOCS } from '../data/sampleRequirements';
 import { SAMPLE_ACTIVITY_DIAGRAMS } from '../data/sampleDiagrams';
@@ -62,6 +63,8 @@ interface RequirementInputProps {
   diagramStrategy?: DiagramCoverageStrategy;
   onChangeDiagramStrategy?: (strategy: DiagramCoverageStrategy) => void;
   onGenerateFromDiagram?: () => void;
+  llmSettings?: LLMProviderSettings;
+  onOpenLlmSettings?: () => void;
 }
 
 export const RequirementInput: React.FC<RequirementInputProps> = ({
@@ -86,6 +89,8 @@ export const RequirementInput: React.FC<RequirementInputProps> = ({
   diagramStrategy = 'branch',
   onChangeDiagramStrategy,
   onGenerateFromDiagram,
+  llmSettings,
+  onOpenLlmSettings,
 }) => {
   const isEn = config.language === 'en';
   const [activeTab, setActiveTab] = useState<'paste' | 'visual_preview' | 'sample' | 'file' | 'diagram'>('paste');
@@ -528,10 +533,33 @@ export const RequirementInput: React.FC<RequirementInputProps> = ({
             </span>
           )}
 
-          <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-blue-950/40 text-blue-300 border border-blue-500/30 text-[11px] font-medium">
-            <Sparkles className="w-3 h-3 text-blue-400" />
-            <span>{isEn ? 'AI Pipeline: Active' : 'AI Motoru: Aktif & Kesintisiz'}</span>
-          </span>
+          <button
+            type="button"
+            onClick={onOpenLlmSettings}
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-medium transition-colors ${
+              llmSettings?.provider === 'tt_llm'
+                ? 'bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-200 border-cyan-500/40'
+                : 'bg-blue-950/40 hover:bg-blue-900/50 text-blue-300 border-blue-500/30'
+            }`}
+            title={
+              isEn
+                ? 'Click to configure AI / LLM provider in Settings'
+                : 'Ayarlar üzerinden AI / LLM sağlayıcısını değiştirmek için tıklayın'
+            }
+          >
+            <Sparkles
+              className={`w-3 h-3 ${
+                llmSettings?.provider === 'tt_llm' ? 'text-cyan-400' : 'text-blue-400'
+              }`}
+            />
+            <span>
+              {llmSettings?.provider === 'tt_llm'
+                ? `TT LLM${llmSettings.ttLlm?.modelName ? ` • ${llmSettings.ttLlm.modelName}` : ''}`
+                : isEn
+                ? 'AI: OpenRouter'
+                : 'AI: OpenRouter (Mevcut)'}
+            </span>
+          </button>
         </div>
 
         {/* Right: Static Test & Quality Gate Trigger + Main Generate Button */}

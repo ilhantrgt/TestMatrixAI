@@ -3,6 +3,12 @@ import {
   generateEngineeringRecommendations,
   calculateGenerationStats,
 } from './engineeringEvaluation.ts';
+import {
+  callTTLLM,
+  isTTLLMActive,
+  resolveTTLLMConfig,
+  LLMProviderSettings,
+} from './llmProvider.ts';
 
 export type DiagramFormat = 'image' | 'mermaid' | 'plantuml' | 'bpmn_xml' | 'text_flow';
 export type DiagramCoverageStrategy = 'branch' | 'basis_path' | 'full_e2e';
@@ -1295,6 +1301,9 @@ async function invokeDiagramAIJson({
   timeoutPerModelMs,
   callOpenRouterFallback,
   openRouterUserPrompt,
+  llmSettings,
+  imageBase64,
+  imageMimeType,
   isAllQuotaExhausted,
   isGeminiQuotaExhausted,
   markGeminiQuotaExhausted,
@@ -1309,12 +1318,98 @@ async function invokeDiagramAIJson({
   timeoutPerModelMs: number;
   callOpenRouterFallback?: (params: { systemPrompt: string; userPrompt: string; timeoutMs?: number }) => Promise<{ text: string; modelUsed: string }>;
   openRouterUserPrompt?: string;
+  llmSettings?: LLMProviderSettings;
+  imageBase64?: string;
+  imageMimeType?: string;
   isAllQuotaExhausted?: () => boolean;
   isGeminiQuotaExhausted?: () => boolean;
   markGeminiQuotaExhausted?: (retrySec?: number, reason?: string) => void;
   checkIsQuotaExhaustedError?: (err: any) => { isQuota: boolean; retrySeconds?: number; reason?: string };
   tag: string;
 }): Promise<any | null> {
+  const parseJsonLoose = (raw: string): any | null => {
+    const cleaned = String(raw || '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (!cleaned) return null;
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const firstBrace = cleaned.indexOf('{');
+      const firstBracket = cleaned.indexOf('[');
+      const start =
+        firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)
+          ? firstBracket
+          : firstBrace;
+      const end = start === firstBracket ? cleaned.lastIndexOf(']') : cleaned.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        try {
+          return JSON.parse(cleaned.slice(start, end + 1).replace(/,\s*([}\]])/g, '$1'));
+        } catch {}
+      }
+      return null;
+    }
+  };
+
+  if (isTTLLMActive(llmSettings)) {
+    const resolvedTT = resolveTTLLMConfig(llmSettings?.ttLlm);
+    const shouldCallTT = !(imageBase64 && !resolvedTT.supportsVision);
+    if (shouldCallTT) {
+      try {
+        const promptText =
+          openRouterUserPrompt ||
+          (typeof contents === 'string'
+            ? contents
+            : Array.isArray(contents?.parts)
+            ? contents.parts.map((p: any) => p.text || '').filter(Boolean).join('\n')
+            : '');
+        const ttRes = await callTTLLM({
+          systemPrompt,
+          userPrompt: promptText,
+          ttLlmConfig: resolvedTT,
+          imageBase64,
+          imageMimeType,
+          forceJson: true,
+        });
+        const parsed = parseJsonLoose(ttRes.text);
+        if (parsed) {
+          console.log(`[Diagram AI:${tag}] SUCCESS with TT LLM '${ttRes.modelUsed}'`);
+          return parsed;
+        }
+        throw new Error(`TT LLM ('${ttRes.modelUsed}') geçerli JSON üretmedi.`);
+      } catch (ttErr: any) {
+        if (!resolvedTT.fallbackToDefault) {
+          throw ttErr;
+        }
+        console.info(`[Diagram AI:${tag}] TT LLM unavailable, falling back to default engine:`, ttErr?.message || ttErr);
+      }
+    } else if (!resolvedTT.fallbackToDefault) {
+      throw new Error(
+        'Seçili TT LLM modelinde "Görsel (Vision) Desteği" kapalı. Görsel diyagram analizi için Ayarlar > AI / LLM Modeli sekmesinden Vision desteğini veya yedek sağlayıcıya düşme seçeneğini açın, ya da Mermaid/PlantUML/Draw.io XML metni yapıştırın.'
+      );
+    }
+  }
+
+  const preferOpenRouterFirst =
+    !imageBase64 &&
+    (!llmSettings || llmSettings.provider === 'openrouter') &&
+    Boolean(openRouterUserPrompt && callOpenRouterFallback) &&
+    !(isAllQuotaExhausted && isAllQuotaExhausted());
+
+  if (preferOpenRouterFirst && callOpenRouterFallback && openRouterUserPrompt) {
+    try {
+      const orRes = await callOpenRouterFallback({
+        systemPrompt,
+        userPrompt: openRouterUserPrompt,
+        timeoutMs: 15000,
+      });
+      if (orRes?.text) {
+        const parsed = parseJsonLoose(orRes.text);
+        if (parsed) return parsed;
+      }
+    } catch (orErr: any) {
+      console.info(`[Diagram AI:${tag}] OpenRouter pool unavailable, checking fallback:`, orErr?.message || orErr);
+    }
+  }
+
   if (geminiKey && !(isGeminiQuotaExhausted && isGeminiQuotaExhausted()) && !(isAllQuotaExhausted && isAllQuotaExhausted())) {
     const ai = new GoogleGenAI({
       apiKey: geminiKey,
@@ -1346,10 +1441,11 @@ async function invokeDiagramAIJson({
         const response = await Promise.race([apiCall, timeoutPromise]);
         const rawText = (response?.text || '').trim();
         if (rawText) {
-          const cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-          const parsed = JSON.parse(cleaned);
-          console.log(`[Diagram AI:${tag}] SUCCESS with '${model}'`);
-          return parsed;
+          const parsed = parseJsonLoose(rawText);
+          if (parsed) {
+            console.log(`[Diagram AI:${tag}] SUCCESS with '${model}'`);
+            return parsed;
+          }
         }
       } catch (err: any) {
         const msg = String(err?.message || '');
@@ -1372,25 +1468,16 @@ async function invokeDiagramAIJson({
     }
   }
 
-  if (openRouterUserPrompt && callOpenRouterFallback && !(isAllQuotaExhausted && isAllQuotaExhausted())) {
+  if (!preferOpenRouterFirst && openRouterUserPrompt && callOpenRouterFallback && !(isAllQuotaExhausted && isAllQuotaExhausted())) {
     try {
       const orRes = await callOpenRouterFallback({
         systemPrompt,
         userPrompt: openRouterUserPrompt,
-        timeoutMs: 5000,
+        timeoutMs: 15000,
       });
       if (orRes?.text) {
-        const cleaned = orRes.text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-        const firstBrace = cleaned.indexOf('{');
-        const firstBracket = cleaned.indexOf('[');
-        const start =
-          firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)
-            ? firstBracket
-            : firstBrace;
-        const end = start === firstBracket ? cleaned.lastIndexOf(']') : cleaned.lastIndexOf('}');
-        if (start !== -1 && end > start) {
-          return JSON.parse(cleaned.slice(start, end + 1));
-        }
+        const parsed = parseJsonLoose(orRes.text);
+        if (parsed) return parsed;
       }
     } catch (orErr: any) {
       console.info(`[Diagram AI:${tag}] OpenRouter fallback unavailable:`, orErr?.message || orErr);
@@ -1408,6 +1495,7 @@ async function extractDiagramGraphFromImage({
   diagramImageMimeType,
   diagramFileName,
   geminiKey,
+  llmSettings,
   isAllQuotaExhausted,
   isGeminiQuotaExhausted,
   markGeminiQuotaExhausted,
@@ -1417,6 +1505,7 @@ async function extractDiagramGraphFromImage({
   diagramImageMimeType: string;
   diagramFileName?: string;
   geminiKey?: string;
+  llmSettings?: LLMProviderSettings;
   isAllQuotaExhausted?: () => boolean;
   isGeminiQuotaExhausted?: () => boolean;
   markGeminiQuotaExhausted?: (retrySec?: number, reason?: string) => void;
@@ -1464,7 +1553,8 @@ ${diagramFileName ? `File Name: ${diagramFileName}` : ''}
 RULES:
 - "type" MUST be one of: "start", "end", "action", "decision", "fork_join".
 - Read every decision diamond and its outgoing branch labels (e.g., "Yes"/"No", "Evet"/"Hayır", error codes, conditions).
-- Include ALL nodes and edges faithfully so every flow path can be enumerated.`;
+- Include ALL nodes and edges faithfully so every flow path can be enumerated.
+OUTPUT JSON FORMAT: { "processTitle": "...", "swimlanes": ["..."], "nodes": [{"id":"...","label":"...","type":"action","swimlane":"..."}], "edges": [{"from":"...","to":"...","label":"...","isNegative":false}] }`;
 
   const extracted = await invokeDiagramAIJson({
     geminiKey,
@@ -1478,6 +1568,10 @@ RULES:
     },
     responseSchema: graphSchema,
     timeoutPerModelMs: 16000,
+    llmSettings,
+    imageBase64: cleanBase64,
+    imageMimeType: diagramImageMimeType,
+    openRouterUserPrompt: visionPrompt,
     isAllQuotaExhausted,
     isGeminiQuotaExhausted,
     markGeminiQuotaExhausted,
@@ -1545,6 +1639,7 @@ export async function analyzeDiagramAndGenerateTests({
   corporateRules = [],
   config = {},
   isTurkish = true,
+  llmSettings,
   callOpenRouterFallback,
   isAllQuotaExhausted,
   isGeminiQuotaExhausted,
@@ -1559,6 +1654,7 @@ export async function analyzeDiagramAndGenerateTests({
   corporateRules?: any[];
   config?: any;
   isTurkish?: boolean;
+  llmSettings?: LLMProviderSettings;
   callOpenRouterFallback?: (params: {
     systemPrompt: string;
     userPrompt: string;
@@ -1597,6 +1693,7 @@ export async function analyzeDiagramAndGenerateTests({
       diagramImageMimeType,
       diagramFileName,
       geminiKey,
+      llmSettings,
       isAllQuotaExhausted,
       isGeminiQuotaExhausted,
       markGeminiQuotaExhausted,
@@ -1669,10 +1766,12 @@ STRICT RULES:
 4. "testType" MUST be one of: "Pozitif (Fonksiyonel Doğruluk)", "Negatif (Hata Yönetimi)", "Durum Geçiş Testi (State Transition)", "Karar Tablosu Testi (Decision Table)", "Sınır Değer Analizi (BVA)", "Kullanım Senaryosu Testi (Use Case)", "Güvenlik ve Yetki Testi (Security)", "Performans ve Ölçeklenebilirlik (Performance)".
 5. Every testCase "reqId" MUST match one of the provided "FLOW-XX" IDs. Return ONLY valid JSON.`;
 
+    const usingTTLLM = isTTLLMActive(llmSettings);
     const aiAvailable =
-      Boolean(geminiKey) &&
-      !(isGeminiQuotaExhausted && isGeminiQuotaExhausted()) &&
-      !(isAllQuotaExhausted && isAllQuotaExhausted());
+      usingTTLLM ||
+      (Boolean(geminiKey) &&
+        !(isGeminiQuotaExhausted && isGeminiQuotaExhausted()) &&
+        !(isAllQuotaExhausted && isAllQuotaExhausted()));
 
     const batchPromises: Promise<any[]>[] = [];
 
@@ -1694,7 +1793,7 @@ STRICT RULES:
           .join('\n\n');
 
         const userPrompt = `Process Title: ${workingGraph!.processTitle}
-Generate node-by-node test cases for these ${chunk.length} Activity Diagram paths (map every node in "Nodes" to a numbered step!):
+Generate node-by-node test cases for these ${chunk.length} Activity Diagram paths (map every node in "Nodes" to a numbered step!) and return JSON { "testCases": [...] }:
 
 ${pathSpecs}`;
 
@@ -1708,12 +1807,13 @@ ${pathSpecs}`;
             timeoutPerModelMs: 9000,
             callOpenRouterFallback,
             openRouterUserPrompt: `${baseSystemPrompt}\n\n${userPrompt}`,
+            llmSettings,
             isAllQuotaExhausted,
             isGeminiQuotaExhausted,
             markGeminiQuotaExhausted,
             checkIsQuotaExhaustedError,
             tag: `PathsBatch-${chunkIdx + 1}`,
-          }).then((res) => (Array.isArray(res?.testCases) ? res.testCases : []))
+          }).then((res) => (Array.isArray(res?.testCases) ? res.testCases : Array.isArray(res) ? res : []))
         );
       });
 
@@ -1731,7 +1831,7 @@ ${pathSpecs}`;
 
         const decPrompt = `Process Title: ${workingGraph!.processTitle}
 Valid reqIds: [${reqIdsList}]
-Generate 1 BVA or Decision Table test case for EACH decision diamond below (boundary min/exact/max+1/null):
+Generate 1 BVA or Decision Table test case for EACH decision diamond below (boundary min/exact/max+1/null) and return JSON { "testCases": [...] }:
 ${decSpecs}`;
 
         batchPromises.push(
@@ -1744,12 +1844,13 @@ ${decSpecs}`;
             timeoutPerModelMs: 9000,
             callOpenRouterFallback,
             openRouterUserPrompt: `${baseSystemPrompt}\n\n${decPrompt}`,
+            llmSettings,
             isAllQuotaExhausted,
             isGeminiQuotaExhausted,
             markGeminiQuotaExhausted,
             checkIsQuotaExhaustedError,
             tag: 'DeepQA-Decisions',
-          }).then((res) => (Array.isArray(res?.testCases) ? res.testCases : []))
+          }).then((res) => (Array.isArray(res?.testCases) ? res.testCases : Array.isArray(res) ? res : []))
         );
       }
 
@@ -1766,7 +1867,7 @@ ${decSpecs}`;
 
         const secNegPrompt = `Process Title: ${workingGraph!.processTitle}
 Valid reqIds: [${reqIdsList}]
-Generate 5 targeted QA test cases (4-6 steps each):
+Generate 5 targeted QA test cases (4-6 steps each) and return JSON { "testCases": [...] }:
 1. Invalid payload & timeout/HTTP 503 rollback on key Actions:
 ${actionSpecs || '- Main action nodes'}
 2. Role authorization & State-Skip bypass security ("Güvenlik ve Yetki Testi (Security)") on Swimlanes:
@@ -1782,12 +1883,13 @@ ${handoffSpecs || 'Single-actor flow (test bypassing decision gates to jump to t
             timeoutPerModelMs: 9000,
             callOpenRouterFallback,
             openRouterUserPrompt: `${baseSystemPrompt}\n\n${secNegPrompt}`,
+            llmSettings,
             isAllQuotaExhausted,
             isGeminiQuotaExhausted,
             markGeminiQuotaExhausted,
             checkIsQuotaExhaustedError,
             tag: 'DeepQA-SecNeg',
-          }).then((res) => (Array.isArray(res?.testCases) ? res.testCases : []))
+          }).then((res) => (Array.isArray(res?.testCases) ? res.testCases : Array.isArray(res) ? res : []))
         );
       }
     }

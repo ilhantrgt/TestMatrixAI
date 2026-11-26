@@ -331,3 +331,25 @@ export interface OverallStaticTestSummary {
   qualityRecommendations: string[];
   evaluatedAt: string;
 }
+
+export type AIProviderType = 'openrouter' | 'tt_llm';
+
+export interface TTLLMConfig {
+  endpointUrl: string;
+  modelName: string;
+  apiKey: string;
+  authHeaderName?: string;
+  authScheme?: string;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  supportsVision?: boolean;
+  fallbackToDefault?: boolean;
+  extraHeadersJson?: string;
+}
+
+export interface LLMProviderSettings {
+  provider: AIProviderType;
+  ttLlm: TTLLMConfig;
+}
+

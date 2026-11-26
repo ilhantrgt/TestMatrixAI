@@ -4,12 +4,15 @@ import {
   doc,
   setDoc,
   getDoc,
+  getDocFromServer,
   onSnapshot,
   collection,
   query,
   where,
   getDocs,
   deleteDoc,
+  disableNetwork,
+  enableNetwork,
 } from 'firebase/firestore';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -221,6 +224,67 @@ export function getWorkspaceContentSignature(data: UserCloudWorkspace): string {
 
 const QUOTA_STORAGE_KEY = 'tm_firestore_quota_exceeded_timestamp';
 
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+function isPermissionDeniedError(err: any): boolean {
+  if (!err) return false;
+  const msg = typeof err === 'string' ? err : err?.message || err?.code || '';
+  return (
+    err?.code === 'permission-denied' ||
+    msg.includes('Missing or insufficient permissions') ||
+    msg.includes('permission-denied')
+  );
+}
+
+function handleFirestorePermissionError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid ?? null,
+      email: auth.currentUser?.email ?? null,
+      emailVerified: auth.currentUser?.emailVerified ?? null,
+      isAnonymous: auth.currentUser?.isAnonymous ?? null,
+      tenantId: auth.currentUser?.tenantId ?? null,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.warn('[TestMatrix AI Firebase] Permission notice:', JSON.stringify(errInfo));
+}
+
 // Check if quota was exceeded recently (e.g. today)
 function checkInitialQuotaStatus(): boolean {
   if (typeof window === 'undefined') return false;
@@ -232,13 +296,55 @@ function checkInitialQuotaStatus(): boolean {
     if (!isNaN(timestamp) && Date.now() - timestamp < 20 * 60 * 60 * 1000) {
       return true;
     }
+    localStorage.removeItem(QUOTA_STORAGE_KEY);
   } catch {}
   return false;
 }
 
 // Track whether Firestore has hit quota limits today
 let isFirestoreQuotaExceeded = checkInitialQuotaStatus();
+let isNetworkDisabled = false;
 const quotaSubscribers = new Set<(isExceeded: boolean) => void>();
+const activeSnapshotUnsubs = new Set<() => void>();
+
+function registerSnapshotUnsub(unsub: () => void): () => void {
+  activeSnapshotUnsubs.add(unsub);
+  return () => {
+    activeSnapshotUnsubs.delete(unsub);
+    try {
+      unsub();
+    } catch {}
+  };
+}
+
+function detachAllSnapshotListeners() {
+  activeSnapshotUnsubs.forEach((unsub) => {
+    try {
+      unsub();
+    } catch {}
+  });
+  activeSnapshotUnsubs.clear();
+}
+
+function disableFirestoreNetworkSafe() {
+  if (isNetworkDisabled) return;
+  isNetworkDisabled = true;
+  disableNetwork(db).catch(() => {
+    // Ignore disableNetwork failures when offline/uninitialized
+  });
+}
+
+// Immediately prevent Firestore SDK streams/retries on startup if quota was hit today
+if (isFirestoreQuotaExceeded) {
+  disableFirestoreNetworkSafe();
+} else if (typeof window !== 'undefined') {
+  // Validate connection cleanly on startup when quota is not exhausted
+  getDocFromServer(doc(db, 'userData', '__connection_probe__')).catch((err: any) => {
+    if (isQuotaError(err)) {
+      handleQuotaWarning('connectionProbe', err);
+    }
+  });
+}
 
 export function getIsFirestoreQuotaExceeded(): boolean {
   return isFirestoreQuotaExceeded;
@@ -250,6 +356,35 @@ export function subscribeToQuotaStatus(listener: (isExceeded: boolean) => void):
   return () => {
     quotaSubscribers.delete(listener);
   };
+}
+
+export async function retryCloudConnection(): Promise<boolean> {
+  try {
+    localStorage.removeItem(QUOTA_STORAGE_KEY);
+  } catch {}
+  isFirestoreQuotaExceeded = false;
+  isNetworkDisabled = false;
+  try {
+    await enableNetwork(db);
+    await getDocFromServer(doc(db, 'userData', '__connection_probe__'));
+    quotaSubscribers.forEach((cb) => {
+      try {
+        cb(false);
+      } catch {}
+    });
+    return true;
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      handleQuotaWarning('retryCloudConnection', err);
+      return false;
+    }
+    quotaSubscribers.forEach((cb) => {
+      try {
+        cb(false);
+      } catch {}
+    });
+    return true;
+  }
 }
 
 export function getFirestoreUpgradeUrl(): string {
@@ -278,6 +413,7 @@ function isQuotaError(err: any): boolean {
 }
 
 function handleQuotaWarning(context: string, err?: any) {
+  const wasExceeded = isFirestoreQuotaExceeded;
   if (!isFirestoreQuotaExceeded) {
     isFirestoreQuotaExceeded = true;
     try {
@@ -290,16 +426,21 @@ function handleQuotaWarning(context: string, err?: any) {
     });
   }
 
-  // Clear in-flight queues to halt repeat failures
+  // Clear in-flight queues and immediately halt Firestore SDK network streams & backoff loops
   Object.keys(pendingWrites).forEach((k) => delete pendingWrites[k]);
   Object.keys(inFlightWrites).forEach((k) => (inFlightWrites[k] = false));
   Object.keys(pendingSharedWrites).forEach((k) => delete pendingSharedWrites[k]);
   Object.keys(inFlightSharedWrites).forEach((k) => (inFlightSharedWrites[k] = false));
 
-  console.warn(
-    `[TestMatrix AI] Firebase Firestore günlük kota sınırına ulaşıldı (${context}): Veriler yerel tarayıcı hafızasında (Local Storage) korunmaktadır.`,
-    err?.message || err
-  );
+  detachAllSnapshotListeners();
+  disableFirestoreNetworkSafe();
+
+  if (!wasExceeded) {
+    console.warn(
+      `[TestMatrix AI] Firebase Firestore günlük yazma kotası doldu (${context}). Bulut senkronizasyonu duraklatıldı; veriler yerel tarayıcı hafızasında (Local Storage) korunmaktadır.`,
+      err?.message || err
+    );
+  }
 }
 
 /**
@@ -320,6 +461,10 @@ export async function saveUserProfileToCloud(user: UserProfile): Promise<void> {
       handleQuotaWarning('saveUserProfileToCloud', error);
       return;
     }
+    if (isPermissionDeniedError(error)) {
+      handleFirestorePermissionError(error, OperationType.WRITE, `users/${user.id}`);
+      return;
+    }
     console.warn('[TestMatrix AI Firebase] saveUserProfileToCloud warning:', error?.message || error);
   }
 }
@@ -328,7 +473,7 @@ export async function saveUserProfileToCloud(user: UserProfile): Promise<void> {
  * Loads user profile from Firestore `users/{userId}` document
  */
 export async function loadUserProfileFromCloud(userId: string): Promise<UserProfile | null> {
-  if (!userId) return null;
+  if (!userId || isFirestoreQuotaExceeded) return null;
   try {
     const userRef = doc(db, 'users', userId);
     const snap = await getDoc(userRef);
@@ -340,6 +485,10 @@ export async function loadUserProfileFromCloud(userId: string): Promise<UserProf
       handleQuotaWarning('loadUserProfileFromCloud', error);
       return null;
     }
+    if (isPermissionDeniedError(error)) {
+      handleFirestorePermissionError(error, OperationType.GET, `users/${userId}`);
+      return null;
+    }
     console.warn('[TestMatrix AI Firebase] loadUserProfileFromCloud warning:', error?.message || error);
   }
   return null;
@@ -349,7 +498,7 @@ export async function loadUserProfileFromCloud(userId: string): Promise<UserProf
  * Searches for a user profile in Firestore by email address
  */
 export async function findUserInCloudByEmail(email: string): Promise<UserProfile | null> {
-  if (!email) return null;
+  if (!email || isFirestoreQuotaExceeded) return null;
   try {
     const usersRef = collection(db, 'users');
     const q = query(usersRef, where('email', '==', email.toLowerCase().trim()));
@@ -361,6 +510,10 @@ export async function findUserInCloudByEmail(email: string): Promise<UserProfile
   } catch (error: any) {
     if (isQuotaError(error)) {
       handleQuotaWarning('findUserInCloudByEmail', error);
+      return null;
+    }
+    if (isPermissionDeniedError(error)) {
+      handleFirestorePermissionError(error, OperationType.LIST, 'users');
       return null;
     }
     console.warn('[TestMatrix AI Firebase] findUserInCloudByEmail warning:', error?.message || error);
@@ -408,7 +561,11 @@ export async function saveUserDataToCloud(
       inFlightWrites[userId] = false;
       return;
     }
-    console.warn('[TestMatrix AI Firebase] saveUserDataToCloud warning:', error?.message || error);
+    if (isPermissionDeniedError(error)) {
+      handleFirestorePermissionError(error, OperationType.WRITE, `userData/${userId}`);
+    } else {
+      console.warn('[TestMatrix AI Firebase] saveUserDataToCloud warning:', error?.message || error);
+    }
   } finally {
     inFlightWrites[userId] = false;
 
@@ -417,7 +574,7 @@ export async function saveUserDataToCloud(
       delete pendingWrites[userId];
       setTimeout(() => {
         saveUserDataToCloud(userId, nextData);
-      }, 1000);
+      }, 1500);
     }
   }
 }
@@ -426,7 +583,7 @@ export async function saveUserDataToCloud(
  * Loads user workspace data from `userData/{userId}`
  */
 export async function loadUserDataFromCloud(userId: string): Promise<UserCloudWorkspace | null> {
-  if (!userId) return null;
+  if (!userId || isFirestoreQuotaExceeded) return null;
   try {
     const dataRef = doc(db, 'userData', userId);
     const snap = await getDoc(dataRef);
@@ -438,6 +595,10 @@ export async function loadUserDataFromCloud(userId: string): Promise<UserCloudWo
   } catch (error: any) {
     if (isQuotaError(error)) {
       handleQuotaWarning('loadUserDataFromCloud', error);
+      return null;
+    }
+    if (isPermissionDeniedError(error)) {
+      handleFirestorePermissionError(error, OperationType.GET, `userData/${userId}`);
       return null;
     }
     console.warn('[TestMatrix AI Firebase] loadUserDataFromCloud warning:', error?.message || error);
@@ -452,11 +613,11 @@ export function subscribeToUserData(
   userId: string,
   onData: (data: UserCloudWorkspace) => void
 ): () => void {
-  if (!userId) return () => {};
+  if (!userId || isFirestoreQuotaExceeded) return () => {};
   const dataRef = doc(db, 'userData', userId);
-  let unsub: (() => void) | null = null;
+  let wrappedUnsub: (() => void) | null = null;
   try {
-    unsub = onSnapshot(
+    const rawUnsub = onSnapshot(
       dataRef,
       (snap) => {
         if (snap.exists()) {
@@ -470,9 +631,14 @@ export function subscribeToUserData(
           handleQuotaWarning('subscribeToUserData', error);
           return;
         }
+        if (isPermissionDeniedError(error)) {
+          handleFirestorePermissionError(error, OperationType.GET, `userData/${userId}`);
+          return;
+        }
         console.warn('[TestMatrix AI Firebase] subscribeToUserData listener warning:', error?.message || error);
       }
     );
+    wrappedUnsub = registerSnapshotUnsub(rawUnsub);
   } catch (err: any) {
     if (isQuotaError(err)) {
       handleQuotaWarning('subscribeToUserData outer', err);
@@ -480,8 +646,8 @@ export function subscribeToUserData(
   }
 
   return () => {
-    if (unsub) {
-      try { unsub(); } catch {}
+    if (wrappedUnsub) {
+      wrappedUnsub();
     }
   };
 }
@@ -637,6 +803,10 @@ export async function saveSharedProjectToCloud(project: Project, force = false):
  */
 export async function getSharedProjectById(projectId: string): Promise<Project | null> {
   if (!projectId) return null;
+  const localMatch = getLocalSharedProjects().find((p) => p.id === projectId);
+  if (isFirestoreQuotaExceeded) {
+    return localMatch || null;
+  }
   try {
     const projRef = doc(db, 'sharedProjects', projectId);
     const snap = await getDoc(projRef);
@@ -644,9 +814,17 @@ export async function getSharedProjectById(projectId: string): Promise<Project |
       return snap.data() as Project;
     }
   } catch (e: any) {
+    if (isQuotaError(e)) {
+      handleQuotaWarning('getSharedProjectById', e);
+      return localMatch || null;
+    }
+    if (isPermissionDeniedError(e)) {
+      handleFirestorePermissionError(e, OperationType.GET, `sharedProjects/${projectId}`);
+      return localMatch || null;
+    }
     console.warn('[TestMatrix AI Firebase] getSharedProjectById error:', e?.message || e);
   }
-  return null;
+  return localMatch || null;
 }
 
 /**
@@ -658,10 +836,20 @@ export async function deleteSharedProjectFromCloud(projectId: string): Promise<v
   deleteLocalSharedProject(projectId);
   delete lastKnownSharedSignatureMap[projectId];
 
+  if (isFirestoreQuotaExceeded) return;
+
   try {
     const projRef = doc(db, 'sharedProjects', projectId);
     await deleteDoc(projRef);
   } catch (error: any) {
+    if (isQuotaError(error)) {
+      handleQuotaWarning('deleteSharedProjectFromCloud', error);
+      return;
+    }
+    if (isPermissionDeniedError(error)) {
+      handleFirestorePermissionError(error, OperationType.DELETE, `sharedProjects/${projectId}`);
+      return;
+    }
     console.warn('[TestMatrix AI Firebase] deleteSharedProjectFromCloud warning:', error?.message || error);
   }
 }
@@ -702,8 +890,8 @@ export async function loadSharedProjectsForUser(
     }
   });
 
-  // 2. Fetch all shared projects from Firestore and filter
-  if (normalizedEmail || userId) {
+  // 2. Fetch shared projects from Firestore if quota allows
+  if ((normalizedEmail || userId) && !isFirestoreQuotaExceeded) {
     try {
       const sharedRef = collection(db, 'sharedProjects');
       const allSnap = await getDocs(sharedRef);
@@ -715,7 +903,13 @@ export async function loadSharedProjectsForUser(
         }
       });
     } catch (error: any) {
-      console.warn('[TestMatrix AI Firebase] loadSharedProjectsForUser warning:', error?.message || error);
+      if (isQuotaError(error)) {
+        handleQuotaWarning('loadSharedProjectsForUser', error);
+      } else if (isPermissionDeniedError(error)) {
+        handleFirestorePermissionError(error, OperationType.LIST, 'sharedProjects');
+      } else {
+        console.warn('[TestMatrix AI Firebase] loadSharedProjectsForUser warning:', error?.message || error);
+      }
     }
   }
 
@@ -772,35 +966,49 @@ export function subscribeToSharedProjectsForUser(
     unsubs.push(() => channel.close());
   }
 
-  // Real-time Firestore listener on entire sharedProjects collection
-  try {
-    const sharedRef = collection(db, 'sharedProjects');
-    const unsub = onSnapshot(
-      sharedRef,
-      (snap) => {
-        snap.docChanges().forEach((change) => {
-          const docId = change.doc.id;
-          if (change.type === 'removed') {
-            delete projectsById[docId];
-          } else {
-            const data = change.doc.data() as Project;
-            if (checkProjectMatchesUser(data, normalizedEmail, userId)) {
-              projectsById[docId] = { ...data, isShared: true };
-              saveLocalSharedProject(data);
-            } else {
+  // Real-time Firestore listener only if quota is not exhausted
+  if (!isFirestoreQuotaExceeded) {
+    try {
+      const sharedRef = collection(db, 'sharedProjects');
+      const rawUnsub = onSnapshot(
+        sharedRef,
+        (snap) => {
+          snap.docChanges().forEach((change) => {
+            const docId = change.doc.id;
+            if (change.type === 'removed') {
               delete projectsById[docId];
+            } else {
+              const data = change.doc.data() as Project;
+              if (checkProjectMatchesUser(data, normalizedEmail, userId)) {
+                projectsById[docId] = { ...data, isShared: true };
+                saveLocalSharedProject(data);
+              } else {
+                delete projectsById[docId];
+              }
             }
+          });
+          emit();
+        },
+        (error: any) => {
+          if (isQuotaError(error)) {
+            handleQuotaWarning('subscribeToSharedProjectsForUser', error);
+            return;
           }
-        });
-        emit();
-      },
-      (error) => {
-        console.warn('[TestMatrix AI Firebase] Realtime shared projects listener warning:', error?.message || error);
+          if (isPermissionDeniedError(error)) {
+            handleFirestorePermissionError(error, OperationType.LIST, 'sharedProjects');
+            return;
+          }
+          console.warn('[TestMatrix AI Firebase] Realtime shared projects listener warning:', error?.message || error);
+        }
+      );
+      unsubs.push(registerSnapshotUnsub(rawUnsub));
+    } catch (err: any) {
+      if (isQuotaError(err)) {
+        handleQuotaWarning('subscribeToSharedProjectsForUser outer', err);
+      } else {
+        console.warn('[TestMatrix AI Firebase] subscribeToSharedProjectsForUser outer error:', err?.message || err);
       }
-    );
-    unsubs.push(unsub);
-  } catch (err: any) {
-    console.warn('[TestMatrix AI Firebase] subscribeToSharedProjectsForUser outer error:', err?.message || err);
+    }
   }
 
   return () => {
@@ -838,34 +1046,40 @@ export function subscribeToSharedProject(
     unsubs.push(() => channel.close());
   }
 
-  // 2. Firestore document listener
-  try {
-    const projRef = doc(db, 'sharedProjects', projectId);
-    const unsubDoc = onSnapshot(
-      projRef,
-      (snap) => {
-        if (snap.exists()) {
-          const proj = snap.data() as Project;
-          const sig = getProjectContentSignature(proj);
-          if (lastKnownSharedSignatureMap[projectId] !== sig) {
-            lastKnownSharedSignatureMap[projectId] = sig;
-            saveLocalSharedProject(proj);
-            onUpdate(proj);
+  // 2. Firestore document listener (only when quota allows)
+  if (!isFirestoreQuotaExceeded) {
+    try {
+      const projRef = doc(db, 'sharedProjects', projectId);
+      const rawUnsubDoc = onSnapshot(
+        projRef,
+        (snap) => {
+          if (snap.exists()) {
+            const proj = snap.data() as Project;
+            const sig = getProjectContentSignature(proj);
+            if (lastKnownSharedSignatureMap[projectId] !== sig) {
+              lastKnownSharedSignatureMap[projectId] = sig;
+              saveLocalSharedProject(proj);
+              onUpdate(proj);
+            }
           }
+        },
+        (error: any) => {
+          if (isQuotaError(error)) {
+            handleQuotaWarning('subscribeToSharedProject', error);
+            return;
+          }
+          if (isPermissionDeniedError(error)) {
+            handleFirestorePermissionError(error, OperationType.GET, `sharedProjects/${projectId}`);
+            return;
+          }
+          console.warn('[TestMatrix AI Firebase] subscribeToSharedProject listener warning:', error?.message || error);
         }
-      },
-      (error: any) => {
-        if (isQuotaError(error)) {
-          handleQuotaWarning('subscribeToSharedProject', error);
-          return;
-        }
-        console.warn('[TestMatrix AI Firebase] subscribeToSharedProject listener warning:', error?.message || error);
+      );
+      unsubs.push(registerSnapshotUnsub(rawUnsubDoc));
+    } catch (err: any) {
+      if (isQuotaError(err)) {
+        handleQuotaWarning('subscribeToSharedProject outer', err);
       }
-    );
-    unsubs.push(unsubDoc);
-  } catch (err: any) {
-    if (isQuotaError(err)) {
-      handleQuotaWarning('subscribeToSharedProject outer', err);
     }
   }
 
