@@ -1371,19 +1371,19 @@ async function invokeDiagramAIJson({
         });
         const parsed = parseJsonLoose(ttRes.text);
         if (parsed) {
-          console.log(`[Diagram AI:${tag}] SUCCESS with TT LLM '${ttRes.modelUsed}'`);
+          console.log(`[Diagram AI:${tag}] SUCCESS with Kurumsal LLM '${ttRes.modelUsed}'`);
           return parsed;
         }
-        throw new Error(`TT LLM ('${ttRes.modelUsed}') geçerli JSON üretmedi.`);
+        throw new Error(`Kurumsal LLM ('${ttRes.modelUsed}') geçerli JSON üretmedi.`);
       } catch (ttErr: any) {
         if (!resolvedTT.fallbackToDefault) {
           throw ttErr;
         }
-        console.info(`[Diagram AI:${tag}] TT LLM unavailable, falling back to default engine:`, ttErr?.message || ttErr);
+        console.info(`[Diagram AI:${tag}] Kurumsal LLM unavailable, falling back to default engine:`, ttErr?.message || ttErr);
       }
     } else if (!resolvedTT.fallbackToDefault) {
       throw new Error(
-        'Seçili TT LLM modelinde "Görsel (Vision) Desteği" kapalı. Görsel diyagram analizi için Ayarlar > AI / LLM Modeli sekmesinden Vision desteğini veya yedek sağlayıcıya düşme seçeneğini açın, ya da Mermaid/PlantUML/Draw.io XML metni yapıştırın.'
+        'Seçili Kurumsal LLM modelinde "Görsel (Vision) Desteği" kapalı. Görsel diyagram analizi için Ayarlar > AI / LLM Modeli sekmesinden Vision desteğini veya yedek sağlayıcıya düşme seçeneğini açın, ya da Mermaid/PlantUML/Draw.io XML metni yapıştırın.'
       );
     }
   }

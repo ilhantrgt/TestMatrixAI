@@ -299,8 +299,8 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
     onSaveLlmSettings(llmForm);
     setLlmSavedMsg(
       isEn
-        ? `AI provider saved: ${llmForm.provider === 'tt_llm' ? 'TT LLM' : 'OpenRouter (Default)'}`
-        : `AI sağlayıcı ayarları kaydedildi: ${llmForm.provider === 'tt_llm' ? 'TT LLM' : 'OpenRouter (Mevcut Sistem)'}`
+        ? `AI provider saved: ${llmForm.provider === 'tt_llm' ? 'Kurumsal LLM' : 'OpenRouter (Default)'}`
+        : `AI sağlayıcı ayarları kaydedildi: ${llmForm.provider === 'tt_llm' ? 'Kurumsal LLM' : 'OpenRouter (Mevcut Sistem)'}`
     );
     setTimeout(() => setLlmSavedMsg(null), 2800);
   };
@@ -328,7 +328,7 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
       } else {
         setLlmTestResult({
           ok: false,
-          message: res?.error || (isEn ? 'TT LLM connection failed.' : 'TT LLM bağlantısı başarısız oldu.'),
+          message: res?.error || (isEn ? 'Kurumsal LLM connection failed.' : 'Kurumsal LLM bağlantısı başarısız oldu.'),
         });
       }
     } catch (err: any) {
@@ -415,7 +415,7 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
                   : 'bg-slate-800 text-slate-300'
               }`}
             >
-              {llmSettings.provider === 'tt_llm' ? 'TT LLM' : 'OpenRouter'}
+              {llmSettings.provider === 'tt_llm' ? 'Kurumsal LLM' : 'OpenRouter'}
             </span>
           </button>
 
@@ -485,7 +485,7 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
 
         {/* Modal Scrollable Body */}
         <div className="p-6 overflow-y-auto flex-1 space-y-6">
-          {/* TAB 0: AI / LLM MODEL SEÇİMİ VE TT LLM PARAMETRELERİ */}
+          {/* TAB 0: AI / LLM MODEL SEÇİMİ VE KURUMSAL LLM PARAMETRELERİ */}
           {activeTab === 'llm' && (
             <form onSubmit={handleSaveLlmSubmit} className="space-y-5 max-w-2xl mx-auto">
               <div className="bg-cyan-950/30 border border-cyan-500/30 p-4 rounded-xl flex items-start gap-3">
@@ -498,8 +498,8 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
                   </h3>
                   <p className="text-slate-300 mt-1">
                     {isEn
-                      ? 'Choose between the existing OpenRouter / Gemini pipeline or your parametric TT LLM corporate gateway.'
-                      : 'Mevcut OpenRouter yapısını koruyarak kullanabilir veya şirket içi TT LLM modelinizin bağlantı parametrelerini girip tüm test üretimlerini kendi modelinize yönlendirebilirsiniz.'}
+                      ? 'Choose between the existing OpenRouter / Gemini pipeline or your parametric Kurumsal LLM gateway.'
+                      : 'Mevcut OpenRouter yapısını koruyarak kullanabilir veya şirket içi Kurumsal LLM modelinizin bağlantı parametrelerini girip tüm test üretimlerini kendi modelinize yönlendirebilirsiniz.'}
                   </p>
                 </div>
               </div>
@@ -550,7 +550,7 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-bold text-white flex items-center gap-2">
                       <Cpu className="w-4 h-4 text-cyan-400" />
-                      TT LLM ({isEn ? 'Corporate LLM' : 'Şirket LLM'})
+                      {isEn ? 'Kurumsal LLM (Corporate)' : 'Kurumsal LLM (Şirket LLM)'}
                     </span>
                     {llmForm.provider === 'tt_llm' && (
                       <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />
@@ -558,20 +558,20 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
                     {isEn
-                      ? 'Routes document, diagram, static test & refinement requests to your custom TT LLM API.'
-                      : 'Doküman, diyagram, statik test ve iyileştirme isteklerini parametrik TT LLM API üzerinden yürütür.'}
+                      ? 'Routes document, diagram, static test & refinement requests to your custom Kurumsal LLM API.'
+                      : 'Doküman, diyagram, statik test ve iyileştirme isteklerini parametrik Kurumsal LLM API üzerinden yürütür.'}
                   </p>
                 </button>
               </div>
 
-              {/* Parametric TT LLM Fields */}
+              {/* Parametric Kurumsal LLM Fields */}
               {llmForm.provider === 'tt_llm' && (
                 <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 sm:p-5 space-y-4">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                     <div className="flex items-center gap-2">
                       <SlidersHorizontal className="w-4 h-4 text-cyan-400" />
                       <h4 className="text-xs font-bold text-white">
-                        {isEn ? 'TT LLM Connection & Model Parameters' : 'TT LLM Bağlantı ve Model Parametreleri'}
+                        {isEn ? 'Kurumsal LLM Connection & Model Parameters' : 'Kurumsal LLM Bağlantı ve Model Parametreleri'}
                       </h4>
                     </div>
                     {serverLlmEnvInfo?.endpointConfigured && (
@@ -815,8 +815,8 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
                         </strong>
                         <span className="block text-[11px] text-slate-400">
                           {isEn
-                            ? 'Enable if your TT LLM model accepts image_url inputs for screenshot/image diagram parsing.'
-                            : 'Modeliniz görsel (image_url) destekliyorsa yüklenen diyagram resimlerini de TT LLM okur.'}
+                            ? 'Enable if your Kurumsal LLM model accepts image_url inputs for screenshot/image diagram parsing.'
+                            : 'Modeliniz görsel (image_url) destekliyorsa yüklenen diyagram resimlerini de Kurumsal LLM okur.'}
                         </span>
                       </span>
                     </label>
@@ -837,7 +837,7 @@ export const ConfigurationHubModal: React.FC<ConfigurationHubModalProps> = ({
                         <strong className="text-slate-200">
                           {isEn
                             ? 'Fallback to OpenRouter / ISTQB engine on connection failure'
-                            : 'TT LLM erişilemezse mevcut OpenRouter / ISTQB motoruna otomatik yedek düş'}
+                            : 'Kurumsal LLM erişilemezse mevcut OpenRouter / ISTQB motoruna otomatik yedek düş'}
                         </strong>
                         <span className="block text-[11px] text-slate-400">
                           {isEn

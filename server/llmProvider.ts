@@ -72,11 +72,11 @@ export function normalizeChatCompletionsEndpoint(rawUrl: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`Geçersiz TT LLM Endpoint URL formatı: "${trimmed}". Örn: https://llm.sirket.com.tr/v1/chat/completions`);
+    throw new Error(`Geçersiz Kurumsal LLM Endpoint URL formatı: "${trimmed}". Örn: https://llm.sirket.com.tr/v1/chat/completions`);
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('TT LLM Endpoint URL yalnızca http:// veya https:// protokolünü destekler.');
+    throw new Error('Kurumsal LLM Endpoint URL yalnızca http:// veya https:// protokolünü destekler.');
   }
 
   const lowerPath = parsed.pathname.toLowerCase();
@@ -131,10 +131,10 @@ export async function callTTLLM({
   const resolved = resolveTTLLMConfig(ttLlmConfig);
 
   if (!resolved.endpointUrl) {
-    throw new Error('TT LLM Endpoint URL girilmemiş. Lütfen Ayarlar > AI / LLM Modeli sekmesinden Endpoint adresini tanımlayın.');
+    throw new Error('Kurumsal LLM Endpoint URL girilmemiş. Lütfen Ayarlar > AI / LLM Modeli sekmesinden Endpoint adresini tanımlayın.');
   }
   if (!resolved.modelName) {
-    throw new Error('TT LLM Model Adı girilmemiş. Lütfen Ayarlar > AI / LLM Modeli sekmesinden model adını tanımlayın.');
+    throw new Error('Kurumsal LLM Model Adı girilmemiş. Lütfen Ayarlar > AI / LLM Modeli sekmesinden model adını tanımlayın.');
   }
 
   const endpointUsed = normalizeChatCompletionsEndpoint(resolved.endpointUrl);
@@ -159,7 +159,7 @@ export async function callTTLLM({
         }
       }
     } catch {
-      throw new Error('TT LLM Ek HTTP Başlıkları (Extra Headers) geçerli bir JSON nesnesi olmalıdır.');
+      throw new Error('Kurumsal LLM Ek HTTP Başlıkları (Extra Headers) geçerli bir JSON nesnesi olmalıdır.');
     }
   }
 
@@ -207,7 +207,7 @@ export async function callTTLLM({
     stream: false,
   };
 
-  console.log(`[TT LLM API] Invoking model '${resolved.modelName}' at '${endpointUsed}'...`);
+  console.log(`[Kurumsal LLM API] Invoking model '${resolved.modelName}' at '${endpointUsed}'...`);
 
   let response: Response;
   try {
@@ -222,18 +222,18 @@ export async function callTTLLM({
     const msg = String(err?.message || err);
     if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout')) {
       throw new Error(
-        `TT LLM isteği zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn). Endpoint yanıt süresini veya ağ erişimini kontrol edin.`
+        `Kurumsal LLM isteği zaman aşımına uğradı (${Math.round(timeoutMs / 1000)} sn). Endpoint yanıt süresini veya ağ erişimini kontrol edin.`
       );
     }
     if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
       throw new Error(
-        `TT LLM sunucu adresi çözülemedi (${endpointUsed}). Eğer bu kurum içi (VPN/Intranet) bir adres ise uygulamanın şirket ağı içinde çalıştırılması gerekir.`
+        `Kurumsal LLM sunucu adresi çözülemedi (${endpointUsed}). Eğer bu kurum içi (VPN/Intranet) bir adres ise uygulamanın şirket ağı içinde çalıştırılması gerekir.`
       );
     }
     if (code === 'ECONNREFUSED' || code === 'ECONNRESET') {
-      throw new Error(`TT LLM sunucusuna bağlantı reddedildi (${endpointUsed}). Servisin ayakta olduğundan ve portun erişilebilir olduğundan emin olun.`);
+      throw new Error(`Kurumsal LLM sunucusuna bağlantı reddedildi (${endpointUsed}). Servisin ayakta olduğundan ve portun erişilebilir olduğundan emin olun.`);
     }
-    throw new Error(`TT LLM bağlantı hatası (${endpointUsed}): ${msg}`);
+    throw new Error(`Kurumsal LLM bağlantı hatası (${endpointUsed}): ${msg}`);
   }
 
   if (!response.ok) {
@@ -245,17 +245,17 @@ export async function callTTLLM({
     } catch {}
 
     if (response.status === 401 || response.status === 403) {
-      throw new Error(`TT LLM kimlik doğrulama hatası (HTTP ${response.status}): API Key veya Auth Header bilgisini kontrol edin. ${parsedErr}`.trim());
+      throw new Error(`Kurumsal LLM kimlik doğrulama hatası (HTTP ${response.status}): API Key veya Auth Header bilgisini kontrol edin. ${parsedErr}`.trim());
     }
     if (response.status === 404) {
-      throw new Error(`TT LLM endpoint veya model bulunamadı (HTTP 404): "${endpointUsed}" / "${resolved.modelName}". ${parsedErr}`.trim());
+      throw new Error(`Kurumsal LLM endpoint veya model bulunamadı (HTTP 404): "${endpointUsed}" / "${resolved.modelName}". ${parsedErr}`.trim());
     }
-    throw new Error(`TT LLM HTTP ${response.status} hatası: ${String(parsedErr || response.statusText).slice(0, 300)}`);
+    throw new Error(`Kurumsal LLM HTTP ${response.status} hatası: ${String(parsedErr || response.statusText).slice(0, 300)}`);
   }
 
   const data: any = await response.json().catch(async () => {
     const txt = await response.text().catch(() => '');
-    throw new Error(`TT LLM geçerli JSON HTTP gövdesi döndürmedi: ${txt.slice(0, 200)}`);
+    throw new Error(`Kurumsal LLM geçerli JSON HTTP gövdesi döndürmedi: ${txt.slice(0, 200)}`);
   });
 
   const rawContent =
@@ -268,10 +268,10 @@ export async function callTTLLM({
 
   const content = stripThinkingBlocks(String(rawContent || ''));
   if (!content) {
-    throw new Error(`TT LLM ('${resolved.modelName}') boş yanıt döndürdü.`);
+    throw new Error(`Kurumsal LLM ('${resolved.modelName}') boş yanıt döndürdü.`);
   }
 
   const actualModel = data?.model || resolved.modelName;
-  console.log(`[TT LLM API] SUCCESS using model '${actualModel}'!`);
+  console.log(`[Kurumsal LLM API] SUCCESS using model '${actualModel}'!`);
   return { text: content, modelUsed: actualModel, endpointUsed };
 }

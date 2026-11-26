@@ -554,7 +554,7 @@ export const RequirementInput: React.FC<RequirementInputProps> = ({
             />
             <span>
               {llmSettings?.provider === 'tt_llm'
-                ? `TT LLM${llmSettings.ttLlm?.modelName ? ` • ${llmSettings.ttLlm.modelName}` : ''}`
+                ? `Kurumsal LLM${llmSettings.ttLlm?.modelName ? ` • ${llmSettings.ttLlm.modelName}` : ''}`
                 : isEn
                 ? 'AI: OpenRouter'
                 : 'AI: OpenRouter (Mevcut)'}

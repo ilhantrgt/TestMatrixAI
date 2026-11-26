@@ -247,6 +247,200 @@ function generateEngineeringRecommendations(requirements, testCases, language = 
 
 // server/diagramEngine.ts
 import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
+
+// server/llmProvider.ts
+function getServerTTLLMDefaults() {
+  return {
+    endpointUrl: (process.env.TT_LLM_ENDPOINT || "").trim(),
+    modelName: (process.env.TT_LLM_MODEL || "").trim(),
+    apiKey: (process.env.TT_LLM_API_KEY || "").trim(),
+    authHeaderName: (process.env.TT_LLM_AUTH_HEADER || "Authorization").trim(),
+    authScheme: process.env.TT_LLM_AUTH_SCHEME !== void 0 ? process.env.TT_LLM_AUTH_SCHEME.trim() : "Bearer",
+    temperature: 0.2,
+    maxTokens: 3e3,
+    timeoutMs: 3e4,
+    supportsVision: false,
+    fallbackToDefault: false,
+    extraHeadersJson: ""
+  };
+}
+function resolveTTLLMConfig(clientConfig) {
+  const defaults = getServerTTLLMDefaults();
+  const c = clientConfig || {};
+  const tempRaw = Number(c.temperature);
+  const maxTokRaw = Number(c.maxTokens);
+  const timeoutRaw = Number(c.timeoutMs);
+  return {
+    endpointUrl: String(c.endpointUrl || "").trim() || defaults.endpointUrl,
+    modelName: String(c.modelName || "").trim() || defaults.modelName,
+    apiKey: String(c.apiKey || "").trim() || defaults.apiKey,
+    authHeaderName: String(c.authHeaderName || "").trim() || defaults.authHeaderName || "Authorization",
+    authScheme: c.authScheme !== void 0 ? String(c.authScheme).trim() : defaults.authScheme ?? "Bearer",
+    temperature: Number.isFinite(tempRaw) ? Math.min(Math.max(tempRaw, 0), 1.5) : 0.2,
+    maxTokens: Number.isFinite(maxTokRaw) && maxTokRaw >= 64 ? Math.min(Math.round(maxTokRaw), 32e3) : 3e3,
+    timeoutMs: Number.isFinite(timeoutRaw) && timeoutRaw >= 3e3 ? Math.min(Math.round(timeoutRaw), 12e4) : 3e4,
+    supportsVision: Boolean(c.supportsVision),
+    fallbackToDefault: Boolean(c.fallbackToDefault),
+    extraHeadersJson: String(c.extraHeadersJson || "").trim()
+  };
+}
+function normalizeChatCompletionsEndpoint(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Ge\xE7ersiz Kurumsal LLM Endpoint URL format\u0131: "${trimmed}". \xD6rn: https://llm.sirket.com.tr/v1/chat/completions`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Kurumsal LLM Endpoint URL yaln\u0131zca http:// veya https:// protokol\xFCn\xFC destekler.");
+  }
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (lowerPath.includes("/chat/completions") || lowerPath.endsWith("/completions") || lowerPath.includes("/api/chat") || lowerPath.includes("/api/generate") || parsed.searchParams.has("api-version")) {
+    return parsed.toString();
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (cleanPath.endsWith("/v1") || cleanPath.endsWith("/openai")) {
+    parsed.pathname = `${cleanPath}/chat/completions`;
+  } else {
+    parsed.pathname = `${cleanPath}/v1/chat/completions`;
+  }
+  return parsed.toString();
+}
+function isTTLLMActive(llmSettings) {
+  return llmSettings?.provider === "tt_llm";
+}
+function stripThinkingBlocks(text) {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+async function callTTLLM({
+  systemPrompt,
+  userPrompt,
+  temperature,
+  ttLlmConfig,
+  imageBase64,
+  imageMimeType,
+  maxTokensOverride,
+  forceJson = true
+}) {
+  const resolved = resolveTTLLMConfig(ttLlmConfig);
+  if (!resolved.endpointUrl) {
+    throw new Error("Kurumsal LLM Endpoint URL girilmemi\u015F. L\xFCtfen Ayarlar > AI / LLM Modeli sekmesinden Endpoint adresini tan\u0131mlay\u0131n.");
+  }
+  if (!resolved.modelName) {
+    throw new Error("Kurumsal LLM Model Ad\u0131 girilmemi\u015F. L\xFCtfen Ayarlar > AI / LLM Modeli sekmesinden model ad\u0131n\u0131 tan\u0131mlay\u0131n.");
+  }
+  const endpointUsed = normalizeChatCompletionsEndpoint(resolved.endpointUrl);
+  const headers = {
+    "Content-Type": "application/json"
+  };
+  if (resolved.apiKey) {
+    const headerName = resolved.authHeaderName || "Authorization";
+    const scheme = resolved.authScheme || "";
+    headers[headerName] = scheme ? `${scheme} ${resolved.apiKey}` : resolved.apiKey;
+  }
+  if (resolved.extraHeadersJson) {
+    try {
+      const parsedExtra = JSON.parse(resolved.extraHeadersJson);
+      if (parsedExtra && typeof parsedExtra === "object" && !Array.isArray(parsedExtra)) {
+        for (const [k, v] of Object.entries(parsedExtra)) {
+          if (k && v !== void 0 && v !== null) {
+            headers[String(k).trim()] = String(v);
+          }
+        }
+      }
+    } catch {
+      throw new Error("Kurumsal LLM Ek HTTP Ba\u015Fl\u0131klar\u0131 (Extra Headers) ge\xE7erli bir JSON nesnesi olmal\u0131d\u0131r.");
+    }
+  }
+  const jsonRuleSuffix = forceJson ? "\n\n\xD6NEML\u0130 KURAL: Yan\u0131t\u0131n\u0131z YALNIZCA ge\xE7erli bir JSON i\xE7ermelidir. Markdown kod bloklar\u0131 (```json veya ```), a\xE7\u0131klama metni, selamlama veya kapan\u0131\u015F c\xFCmlesi EKLEMEY\u0130N." : "";
+  const userContent = imageBase64 && imageMimeType && resolved.supportsVision ? [
+    { type: "text", text: userPrompt },
+    {
+      type: "image_url",
+      image_url: {
+        url: imageBase64.startsWith("data:") ? imageBase64 : `data:${imageMimeType};base64,${imageBase64}`
+      }
+    }
+  ] : userPrompt;
+  const effectiveTemp = typeof temperature === "number" && Number.isFinite(temperature) ? temperature : resolved.temperature ?? 0.2;
+  const effectiveMaxTokens = maxTokensOverride ?? resolved.maxTokens ?? 3e3;
+  const timeoutMs = resolved.timeoutMs ?? 3e4;
+  const bodyPayload = {
+    model: resolved.modelName,
+    messages: [
+      {
+        role: "system",
+        content: `${systemPrompt}${jsonRuleSuffix}`
+      },
+      {
+        role: "user",
+        content: userContent
+      }
+    ],
+    temperature: effectiveTemp,
+    max_tokens: effectiveMaxTokens,
+    stream: false
+  };
+  console.log(`[Kurumsal LLM API] Invoking model '${resolved.modelName}' at '${endpointUsed}'...`);
+  let response;
+  try {
+    response = await fetch(endpointUsed, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (err) {
+    const code = err?.cause?.code || err?.code || "";
+    const msg = String(err?.message || err);
+    if (err?.name === "TimeoutError" || err?.name === "AbortError" || msg.toLowerCase().includes("timeout")) {
+      throw new Error(
+        `Kurumsal LLM iste\u011Fi zaman a\u015F\u0131m\u0131na u\u011Frad\u0131 (${Math.round(timeoutMs / 1e3)} sn). Endpoint yan\u0131t s\xFCresini veya a\u011F eri\u015Fimini kontrol edin.`
+      );
+    }
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+      throw new Error(
+        `Kurumsal LLM sunucu adresi \xE7\xF6z\xFClemedi (${endpointUsed}). E\u011Fer bu kurum i\xE7i (VPN/Intranet) bir adres ise uygulaman\u0131n \u015Firket a\u011F\u0131 i\xE7inde \xE7al\u0131\u015Ft\u0131r\u0131lmas\u0131 gerekir.`
+      );
+    }
+    if (code === "ECONNREFUSED" || code === "ECONNRESET") {
+      throw new Error(`Kurumsal LLM sunucusuna ba\u011Flant\u0131 reddedildi (${endpointUsed}). Servisin ayakta oldu\u011Fundan ve portun eri\u015Filebilir oldu\u011Fundan emin olun.`);
+    }
+    throw new Error(`Kurumsal LLM ba\u011Flant\u0131 hatas\u0131 (${endpointUsed}): ${msg}`);
+  }
+  if (!response.ok) {
+    const rawErr = await response.text().catch(() => "");
+    let parsedErr = rawErr;
+    try {
+      const parsed = JSON.parse(rawErr);
+      parsedErr = parsed.error?.message || parsed.message || parsed.detail || rawErr;
+    } catch {
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(`Kurumsal LLM kimlik do\u011Frulama hatas\u0131 (HTTP ${response.status}): API Key veya Auth Header bilgisini kontrol edin. ${parsedErr}`.trim());
+    }
+    if (response.status === 404) {
+      throw new Error(`Kurumsal LLM endpoint veya model bulunamad\u0131 (HTTP 404): "${endpointUsed}" / "${resolved.modelName}". ${parsedErr}`.trim());
+    }
+    throw new Error(`Kurumsal LLM HTTP ${response.status} hatas\u0131: ${String(parsedErr || response.statusText).slice(0, 300)}`);
+  }
+  const data = await response.json().catch(async () => {
+    const txt = await response.text().catch(() => "");
+    throw new Error(`Kurumsal LLM ge\xE7erli JSON HTTP g\xF6vdesi d\xF6nd\xFCrmedi: ${txt.slice(0, 200)}`);
+  });
+  const rawContent = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.message?.content ?? data?.response ?? data?.output_text ?? "";
+  const content = stripThinkingBlocks(String(rawContent || ""));
+  if (!content) {
+    throw new Error(`Kurumsal LLM ('${resolved.modelName}') bo\u015F yan\u0131t d\xF6nd\xFCrd\xFC.`);
+  }
+  const actualModel = data?.model || resolved.modelName;
+  console.log(`[Kurumsal LLM API] SUCCESS using model '${actualModel}'!`);
+  return { text: content, modelUsed: actualModel, endpointUsed };
+}
+
+// server/diagramEngine.ts
 var NEGATIVE_BRANCH_REGEX = /\b(hayır|hayir|no|false|fail|failed|error|hata|red|reject|rejected|iptal|cancel|geçersiz|gecersiz|invalid|blocked|bloke|timeout|zaman\s*aşım|yetersiz|yetkisiz|forbidden|400|401|403|404|409|422|500|503|başarısız|basarisiz|eksik|ret|süre\s*doldu)\b/i;
 function decodeHtmlEntities(input) {
   let out = input;
@@ -1139,12 +1333,82 @@ async function invokeDiagramAIJson({
   timeoutPerModelMs,
   callOpenRouterFallback,
   openRouterUserPrompt,
+  llmSettings,
+  imageBase64,
+  imageMimeType,
   isAllQuotaExhausted,
   isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
   markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
   checkIsQuotaExhaustedError: checkIsQuotaExhaustedError2,
   tag
 }) {
+  const parseJsonLoose = (raw) => {
+    const cleaned = String(raw || "").replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    if (!cleaned) return null;
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const firstBrace = cleaned.indexOf("{");
+      const firstBracket = cleaned.indexOf("[");
+      const start = firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace) ? firstBracket : firstBrace;
+      const end = start === firstBracket ? cleaned.lastIndexOf("]") : cleaned.lastIndexOf("}");
+      if (start !== -1 && end > start) {
+        try {
+          return JSON.parse(cleaned.slice(start, end + 1).replace(/,\s*([}\]])/g, "$1"));
+        } catch {
+        }
+      }
+      return null;
+    }
+  };
+  if (isTTLLMActive(llmSettings)) {
+    const resolvedTT = resolveTTLLMConfig(llmSettings?.ttLlm);
+    const shouldCallTT = !(imageBase64 && !resolvedTT.supportsVision);
+    if (shouldCallTT) {
+      try {
+        const promptText = openRouterUserPrompt || (typeof contents === "string" ? contents : Array.isArray(contents?.parts) ? contents.parts.map((p) => p.text || "").filter(Boolean).join("\n") : "");
+        const ttRes = await callTTLLM({
+          systemPrompt,
+          userPrompt: promptText,
+          ttLlmConfig: resolvedTT,
+          imageBase64,
+          imageMimeType,
+          forceJson: true
+        });
+        const parsed = parseJsonLoose(ttRes.text);
+        if (parsed) {
+          console.log(`[Diagram AI:${tag}] SUCCESS with Kurumsal LLM '${ttRes.modelUsed}'`);
+          return parsed;
+        }
+        throw new Error(`Kurumsal LLM ('${ttRes.modelUsed}') ge\xE7erli JSON \xFCretmedi.`);
+      } catch (ttErr) {
+        if (!resolvedTT.fallbackToDefault) {
+          throw ttErr;
+        }
+        console.info(`[Diagram AI:${tag}] Kurumsal LLM unavailable, falling back to default engine:`, ttErr?.message || ttErr);
+      }
+    } else if (!resolvedTT.fallbackToDefault) {
+      throw new Error(
+        'Se\xE7ili Kurumsal LLM modelinde "G\xF6rsel (Vision) Deste\u011Fi" kapal\u0131. G\xF6rsel diyagram analizi i\xE7in Ayarlar > AI / LLM Modeli sekmesinden Vision deste\u011Fini veya yedek sa\u011Flay\u0131c\u0131ya d\xFC\u015Fme se\xE7ene\u011Fini a\xE7\u0131n, ya da Mermaid/PlantUML/Draw.io XML metni yap\u0131\u015Ft\u0131r\u0131n.'
+      );
+    }
+  }
+  const preferOpenRouterFirst = !imageBase64 && (!llmSettings || llmSettings.provider === "openrouter") && Boolean(openRouterUserPrompt && callOpenRouterFallback) && !(isAllQuotaExhausted && isAllQuotaExhausted());
+  if (preferOpenRouterFirst && callOpenRouterFallback && openRouterUserPrompt) {
+    try {
+      const orRes = await callOpenRouterFallback({
+        systemPrompt,
+        userPrompt: openRouterUserPrompt,
+        timeoutMs: 15e3
+      });
+      if (orRes?.text) {
+        const parsed = parseJsonLoose(orRes.text);
+        if (parsed) return parsed;
+      }
+    } catch (orErr) {
+      console.info(`[Diagram AI:${tag}] OpenRouter pool unavailable, checking fallback:`, orErr?.message || orErr);
+    }
+  }
   if (geminiKey && !(isGeminiQuotaExhausted2 && isGeminiQuotaExhausted2()) && !(isAllQuotaExhausted && isAllQuotaExhausted())) {
     const ai = new GoogleGenAI({
       apiKey: geminiKey,
@@ -1171,10 +1435,11 @@ async function invokeDiagramAIJson({
         const response = await Promise.race([apiCall, timeoutPromise]);
         const rawText = (response?.text || "").trim();
         if (rawText) {
-          const cleaned = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-          const parsed = JSON.parse(cleaned);
-          console.log(`[Diagram AI:${tag}] SUCCESS with '${model}'`);
-          return parsed;
+          const parsed = parseJsonLoose(rawText);
+          if (parsed) {
+            console.log(`[Diagram AI:${tag}] SUCCESS with '${model}'`);
+            return parsed;
+          }
         }
       } catch (err) {
         const msg = String(err?.message || "");
@@ -1195,22 +1460,16 @@ async function invokeDiagramAIJson({
       }
     }
   }
-  if (openRouterUserPrompt && callOpenRouterFallback && !(isAllQuotaExhausted && isAllQuotaExhausted())) {
+  if (!preferOpenRouterFirst && openRouterUserPrompt && callOpenRouterFallback && !(isAllQuotaExhausted && isAllQuotaExhausted())) {
     try {
       const orRes = await callOpenRouterFallback({
         systemPrompt,
         userPrompt: openRouterUserPrompt,
-        timeoutMs: 5e3
+        timeoutMs: 15e3
       });
       if (orRes?.text) {
-        const cleaned = orRes.text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-        const firstBrace = cleaned.indexOf("{");
-        const firstBracket = cleaned.indexOf("[");
-        const start = firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace) ? firstBracket : firstBrace;
-        const end = start === firstBracket ? cleaned.lastIndexOf("]") : cleaned.lastIndexOf("}");
-        if (start !== -1 && end > start) {
-          return JSON.parse(cleaned.slice(start, end + 1));
-        }
+        const parsed = parseJsonLoose(orRes.text);
+        if (parsed) return parsed;
       }
     } catch (orErr) {
       console.info(`[Diagram AI:${tag}] OpenRouter fallback unavailable:`, orErr?.message || orErr);
@@ -1223,6 +1482,7 @@ async function extractDiagramGraphFromImage({
   diagramImageMimeType,
   diagramFileName,
   geminiKey,
+  llmSettings,
   isAllQuotaExhausted,
   isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
   markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
@@ -1268,7 +1528,8 @@ ${diagramFileName ? `File Name: ${diagramFileName}` : ""}
 RULES:
 - "type" MUST be one of: "start", "end", "action", "decision", "fork_join".
 - Read every decision diamond and its outgoing branch labels (e.g., "Yes"/"No", "Evet"/"Hay\u0131r", error codes, conditions).
-- Include ALL nodes and edges faithfully so every flow path can be enumerated.`;
+- Include ALL nodes and edges faithfully so every flow path can be enumerated.
+OUTPUT JSON FORMAT: { "processTitle": "...", "swimlanes": ["..."], "nodes": [{"id":"...","label":"...","type":"action","swimlane":"..."}], "edges": [{"from":"...","to":"...","label":"...","isNegative":false}] }`;
   const extracted = await invokeDiagramAIJson({
     geminiKey,
     modelsToTry: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
@@ -1281,6 +1542,10 @@ RULES:
     },
     responseSchema: graphSchema,
     timeoutPerModelMs: 16e3,
+    llmSettings,
+    imageBase64: cleanBase64,
+    imageMimeType: diagramImageMimeType,
+    openRouterUserPrompt: visionPrompt,
     isAllQuotaExhausted,
     isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
     markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
@@ -1325,6 +1590,7 @@ async function analyzeDiagramAndGenerateTests({
   corporateRules = [],
   config = {},
   isTurkish = true,
+  llmSettings,
   callOpenRouterFallback,
   isAllQuotaExhausted,
   isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
@@ -1349,6 +1615,7 @@ ${customInstructions}` : "";
       diagramImageMimeType,
       diagramFileName,
       geminiKey,
+      llmSettings,
       isAllQuotaExhausted,
       isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
       markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
@@ -1407,7 +1674,8 @@ STRICT RULES:
 3. Include realistic domain-specific "testData" (amounts, role tokens, HTTP codes, boundary thresholds) \u2014 never generic placeholders.
 4. "testType" MUST be one of: "Pozitif (Fonksiyonel Do\u011Fruluk)", "Negatif (Hata Y\xF6netimi)", "Durum Ge\xE7i\u015F Testi (State Transition)", "Karar Tablosu Testi (Decision Table)", "S\u0131n\u0131r De\u011Fer Analizi (BVA)", "Kullan\u0131m Senaryosu Testi (Use Case)", "G\xFCvenlik ve Yetki Testi (Security)", "Performans ve \xD6l\xE7eklenebilirlik (Performance)".
 5. Every testCase "reqId" MUST match one of the provided "FLOW-XX" IDs. Return ONLY valid JSON.`;
-    const aiAvailable = Boolean(geminiKey) && !(isGeminiQuotaExhausted2 && isGeminiQuotaExhausted2()) && !(isAllQuotaExhausted && isAllQuotaExhausted());
+    const usingTTLLM = isTTLLMActive(llmSettings);
+    const aiAvailable = usingTTLLM || Boolean(geminiKey) && !(isGeminiQuotaExhausted2 && isGeminiQuotaExhausted2()) && !(isAllQuotaExhausted && isAllQuotaExhausted());
     const batchPromises = [];
     if (aiAvailable) {
       pathChunks.forEach((chunk, chunkIdx) => {
@@ -1420,7 +1688,7 @@ STRICT RULES:
   Goal: ${caseGoal}`;
         }).join("\n\n");
         const userPrompt = `Process Title: ${workingGraph.processTitle}
-Generate node-by-node test cases for these ${chunk.length} Activity Diagram paths (map every node in "Nodes" to a numbered step!):
+Generate node-by-node test cases for these ${chunk.length} Activity Diagram paths (map every node in "Nodes" to a numbered step!) and return JSON { "testCases": [...] }:
 
 ${pathSpecs}`;
         batchPromises.push(
@@ -1435,12 +1703,13 @@ ${pathSpecs}`;
             openRouterUserPrompt: `${baseSystemPrompt}
 
 ${userPrompt}`,
+            llmSettings,
             isAllQuotaExhausted,
             isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
             markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
             checkIsQuotaExhaustedError: checkIsQuotaExhaustedError2,
             tag: `PathsBatch-${chunkIdx + 1}`
-          }).then((res) => Array.isArray(res?.testCases) ? res.testCases : [])
+          }).then((res) => Array.isArray(res?.testCases) ? res.testCases : Array.isArray(res) ? res : [])
         );
       });
       const reqIdsList = synth.requirements.map((r) => r.id).slice(0, 12).join(", ") || "FLOW-01";
@@ -1450,7 +1719,7 @@ ${userPrompt}`,
         ).join("\n");
         const decPrompt = `Process Title: ${workingGraph.processTitle}
 Valid reqIds: [${reqIdsList}]
-Generate 1 BVA or Decision Table test case for EACH decision diamond below (boundary min/exact/max+1/null):
+Generate 1 BVA or Decision Table test case for EACH decision diamond below (boundary min/exact/max+1/null) and return JSON { "testCases": [...] }:
 ${decSpecs}`;
         batchPromises.push(
           invokeDiagramAIJson({
@@ -1464,12 +1733,13 @@ ${decSpecs}`;
             openRouterUserPrompt: `${baseSystemPrompt}
 
 ${decPrompt}`,
+            llmSettings,
             isAllQuotaExhausted,
             isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
             markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
             checkIsQuotaExhaustedError: checkIsQuotaExhaustedError2,
             tag: "DeepQA-Decisions"
-          }).then((res) => Array.isArray(res?.testCases) ? res.testCases : [])
+          }).then((res) => Array.isArray(res?.testCases) ? res.testCases : Array.isArray(res) ? res : [])
         );
       }
       if (coverageStrategy !== "basis_path" && (dims.actionNodes.length > 0 || dims.swimlaneHandoffs.length > 0)) {
@@ -1477,7 +1747,7 @@ ${decPrompt}`,
         const actionSpecs = dims.actionNodes.slice(0, 5).map((a) => `- "${a.label}"`).join("\n");
         const secNegPrompt = `Process Title: ${workingGraph.processTitle}
 Valid reqIds: [${reqIdsList}]
-Generate 5 targeted QA test cases (4-6 steps each):
+Generate 5 targeted QA test cases (4-6 steps each) and return JSON { "testCases": [...] }:
 1. Invalid payload & timeout/HTTP 503 rollback on key Actions:
 ${actionSpecs || "- Main action nodes"}
 2. Role authorization & State-Skip bypass security ("G\xFCvenlik ve Yetki Testi (Security)") on Swimlanes:
@@ -1494,12 +1764,13 @@ ${handoffSpecs || "Single-actor flow (test bypassing decision gates to jump to t
             openRouterUserPrompt: `${baseSystemPrompt}
 
 ${secNegPrompt}`,
+            llmSettings,
             isAllQuotaExhausted,
             isGeminiQuotaExhausted: isGeminiQuotaExhausted2,
             markGeminiQuotaExhausted: markGeminiQuotaExhausted2,
             checkIsQuotaExhaustedError: checkIsQuotaExhaustedError2,
             tag: "DeepQA-SecNeg"
-          }).then((res) => Array.isArray(res?.testCases) ? res.testCases : [])
+          }).then((res) => Array.isArray(res?.testCases) ? res.testCases : Array.isArray(res) ? res : [])
         );
       }
     }
@@ -1736,7 +2007,7 @@ async function callOpenRouterWithFallback({
           temperature,
           max_tokens: 2500
         }),
-        signal: AbortSignal.timeout(Math.min(timeoutMs, 5e3))
+        signal: AbortSignal.timeout(Math.min(Math.max(timeoutMs, 15e3), 3e4))
       });
       if (!response.ok) {
         const errorBody = await response.text().catch(() => "");
@@ -1801,7 +2072,9 @@ var GENERATION_RESULT_CACHE = /* @__PURE__ */ new Map();
 var GENERATION_CACHE_TTL_MS = 15 * 60 * 1e3;
 function computePayloadHash(payload) {
   try {
-    const raw = `${payload?.requirementText || ""}|${JSON.stringify(payload?.config || {})}|${JSON.stringify(payload?.corporateRules || [])}`;
+    const providerKey = payload?.llmSettings?.provider || "openrouter";
+    const ttKey = providerKey === "tt_llm" ? `${payload?.llmSettings?.ttLlm?.endpointUrl || ""}|${payload?.llmSettings?.ttLlm?.modelName || ""}` : "";
+    const raw = `${providerKey}|${ttKey}|${payload?.requirementText || ""}|${JSON.stringify(payload?.config || {})}|${JSON.stringify(payload?.corporateRules || [])}`;
     let hash = 0;
     for (let i = 0; i < raw.length; i++) {
       hash = (hash << 5) - hash + raw.charCodeAt(i);
@@ -1967,11 +2240,11 @@ async function callGeminiWithRetry(ai, params) {
       `Gemini quota limit active (until ${new Date(geminiQuotaExhaustedUntil).toLocaleTimeString()}). Routing to OpenRouter.`
     );
   }
-  const requestedModel = params.model || "gemini-4-hydrogen";
+  const requestedModel = params.model || "gemini-2.5-flash";
   const candidateModels = Array.from(
     /* @__PURE__ */ new Set([
       requestedModel,
-      "gemini-4-hydrogen",
+      "gemini-2.5-flash",
       "gemini-3.1-flash-lite"
     ])
   );
@@ -1998,12 +2271,12 @@ async function callGeminiWithRetry(ai, params) {
       const quotaCheck = checkIsQuotaExhaustedError(err);
       if (quotaCheck.isQuota) {
         markGeminiQuotaExhausted(quotaCheck.retrySeconds, quotaCheck.reason);
-        console.warn(
-          `[Gemini Circuit Breaker] Quota exhausted on '${model}'. Halting Gemini rotation and immediately switching to OpenRouter.`
+        console.info(
+          `[Gemini Circuit Breaker] Quota exhausted on '${model}'. Switching directly to OpenRouter.`
         );
         break;
       } else {
-        console.warn(`[Gemini API] Model '${model}' failed:`, err?.message || err);
+        console.info(`[Gemini API] Model '${model}' skipped (${err?.status || "unavailable"}).`);
       }
     }
   }
@@ -2015,37 +2288,59 @@ async function generateUnifiedAI({
   temperature = 0.2,
   geminiSchema,
   preferredModel,
-  timeoutMs = 6e3
+  timeoutMs = 6e3,
+  llmSettings
 }) {
+  if (isTTLLMActive(llmSettings)) {
+    const resolvedTT = resolveTTLLMConfig(llmSettings?.ttLlm);
+    try {
+      const res = await callTTLLM({
+        systemPrompt,
+        userPrompt,
+        temperature,
+        ttLlmConfig: resolvedTT,
+        forceJson: true
+      });
+      return { text: res.text, provider: "tt_llm", model: res.modelUsed };
+    } catch (ttErr) {
+      if (!resolvedTT.fallbackToDefault) {
+        const err = new Error(ttErr?.message || "Kurumsal LLM ba\u011Flant\u0131 hatas\u0131.");
+        err.isTTLLMExplicitError = true;
+        throw err;
+      }
+      console.info("[AI Pipeline] Kurumsal LLM unavailable, falling back to default AI pool:", ttErr?.message || ttErr);
+    }
+  }
   const geminiKey = process.env.GEMINI_API_KEY;
-  const isOpenRouterPreferred = Boolean(preferredModel) && (preferredModel?.includes("/") || preferredModel?.endsWith(":free"));
+  const isOpenRouterPreferred = !llmSettings || llmSettings.provider === "openrouter" || Boolean(preferredModel) && (preferredModel?.includes("/") || preferredModel?.endsWith(":free"));
   if (isAllAIQuotaExhausted()) {
     console.info("[AI Pipeline] Both Gemini and OpenRouter daily quotas are exhausted. Directing to ISTQB Synthesis Engine.");
     throw new Error("AI_QUOTA_EXHAUSTED: External AI models reached daily quotas. Using ISTQB Synthesis Engine.");
   }
   if (isOpenRouterPreferred && OPENROUTER_API_KEY && !isOpenRouterQuotaExhausted()) {
     try {
-      console.log(`[AI Pipeline] Calling preferred OpenRouter model '${preferredModel}'...`);
+      console.log(`[AI Pipeline] Invoking OpenRouter model pool${preferredModel ? ` ('${preferredModel}')` : ""}...`);
       const res = await callOpenRouterWithFallback({
         systemPrompt,
         userPrompt,
         temperature,
         preferredModel,
-        timeoutMs
+        timeoutMs: Math.max(timeoutMs, 15e3)
       });
       return { text: res.text, provider: "openrouter", model: res.modelUsed };
     } catch (openRouterErr) {
-      console.info("[AI Pipeline] Preferred OpenRouter model unavailable, trying Gemini:", openRouterErr?.message || openRouterErr);
+      console.info("[AI Pipeline] OpenRouter pool unavailable, checking secondary provider:", openRouterErr?.message || openRouterErr);
     }
   }
   if (geminiKey && !isGeminiQuotaExhausted()) {
+    const geminiTimeoutMs = Math.max(timeoutMs, 12e3);
     try {
       console.log("[AI Pipeline] Invoking Google Gemini engine...");
       const ai = new GoogleGenAI2({
         apiKey: geminiKey,
         httpOptions: { headers: { "User-Agent": "aistudio-build" } }
       });
-      const geminiModel = preferredModel && !isOpenRouterPreferred ? preferredModel : "gemini-4-hydrogen";
+      const geminiModel = preferredModel && !isOpenRouterPreferred ? preferredModel : "gemini-2.5-flash";
       const geminiPromise = callGeminiWithRetry(ai, {
         model: geminiModel,
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
@@ -2057,23 +2352,27 @@ async function generateUnifiedAI({
         }
       });
       const timeoutPromise = new Promise(
-        (_, reject) => setTimeout(() => reject(new Error(`Gemini request timed out after ${timeoutMs}ms`)), timeoutMs)
+        (_, reject) => setTimeout(() => reject(new Error(`Gemini timeout after ${geminiTimeoutMs}ms`)), geminiTimeoutMs)
       );
       const { response: geminiRes, modelUsed } = await Promise.race([geminiPromise, timeoutPromise]);
       return { text: geminiRes.text || "", provider: "gemini", model: modelUsed };
     } catch (geminiErr) {
-      console.info("[AI Pipeline] Gemini unavailable (quota or error). Seamlessly transitioning to OpenRouter fallback pool.");
+      if (!isGeminiQuotaExhausted()) {
+        markGeminiQuotaExhausted(300, geminiErr?.message || "Gemini temporary cooldown");
+      }
+      console.info("[AI Pipeline] Transitioning cleanly to OpenRouter pool.");
     }
+  } else if (geminiKey && isGeminiQuotaExhausted() && isOpenRouterPreferred) {
   } else if (geminiKey && isGeminiQuotaExhausted()) {
     console.info(
-      `[AI Pipeline] Gemini quota currently exhausted (until ${new Date(
+      `[AI Pipeline] Gemini cooldown active (until ${new Date(
         geminiQuotaExhaustedUntil
-      ).toLocaleTimeString()}). Directing request straight to OpenRouter.`
+      ).toLocaleTimeString()}). Routing request to OpenRouter.`
     );
   }
-  if (OPENROUTER_API_KEY && !isOpenRouterQuotaExhausted()) {
+  if (!isOpenRouterPreferred && OPENROUTER_API_KEY && !isOpenRouterQuotaExhausted()) {
     try {
-      console.log("[AI Pipeline] Invoking OpenRouter fallback pool...");
+      console.log("[AI Pipeline] Invoking OpenRouter pool...");
       const res = await callOpenRouterWithFallback({
         systemPrompt,
         userPrompt,
@@ -2119,6 +2418,59 @@ app.post("/api/openrouter/set-models", (req, res) => {
     return res.json({ success: true, activeModels: ACTIVE_OPENROUTER_MODELS });
   }
   res.status(400).json({ error: "Ge\xE7ersiz model listesi" });
+});
+app.get("/api/llm/status", (req, res) => {
+  const defaults = getServerTTLLMDefaults();
+  res.json({
+    openRouter: {
+      apiKeyConfigured: Boolean(OPENROUTER_API_KEY),
+      activeModels: ACTIVE_OPENROUTER_MODELS
+    },
+    ttLlmEnv: {
+      endpointConfigured: Boolean(defaults.endpointUrl),
+      endpointPreview: defaults.endpointUrl,
+      modelConfigured: Boolean(defaults.modelName),
+      modelPreview: defaults.modelName,
+      apiKeyConfigured: Boolean(defaults.apiKey),
+      authHeaderName: defaults.authHeaderName,
+      authScheme: defaults.authScheme
+    }
+  });
+});
+app.post("/api/llm/test-connection", async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const ttLlm = req.body?.ttLlm || req.body || {};
+    const resolved = resolveTTLLMConfig(ttLlm);
+    if (!resolved.endpointUrl) {
+      return res.status(400).json({ ok: false, error: "Endpoint URL bo\u015F b\u0131rak\u0131lamaz." });
+    }
+    if (!resolved.modelName) {
+      return res.status(400).json({ ok: false, error: "Model Ad\u0131 bo\u015F b\u0131rak\u0131lamaz." });
+    }
+    const endpointNormalized = normalizeChatCompletionsEndpoint(resolved.endpointUrl);
+    const result = await callTTLLM({
+      systemPrompt: 'You are a health check responder. Reply with valid JSON {"status":"ok"}.',
+      userPrompt: 'Respond with {"status":"ok"} only.',
+      temperature: 0,
+      ttLlmConfig: resolved,
+      maxTokensOverride: 48,
+      forceJson: false
+    });
+    return res.json({
+      ok: true,
+      modelUsed: result.modelUsed,
+      endpointUsed: endpointNormalized,
+      latencyMs: Date.now() - startedAt,
+      sampleReply: result.text.slice(0, 120)
+    });
+  } catch (err) {
+    return res.json({
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err?.message || "Kurumsal LLM ba\u011Flant\u0131 testi ba\u015Far\u0131s\u0131z oldu."
+    });
+  }
 });
 function capitalizeText(str) {
   if (!str) return "";
@@ -3276,6 +3628,7 @@ app.post("/api/generate-test-cases", async (req, res) => {
       requirementText,
       templateColumns,
       corporateRules = [],
+      llmSettings,
       config = {
         positiveCountPerReq: 2,
         negativeCountPerReq: 2,
@@ -3286,6 +3639,8 @@ app.post("/api/generate-test-cases", async (req, res) => {
         customInstructions: ""
       }
     } = req.body;
+    const usingTTLLM = isTTLLMActive(llmSettings);
+    const ttExplicitOnly = usingTTLLM && !resolveTTLLMConfig(llmSettings?.ttLlm).fallbackToDefault;
     if (!requirementText || typeof requirementText !== "string" || requirementText.trim().length === 0) {
       return res.status(400).json({ error: "Gereksinim d\xF6k\xFCman\u0131 metni bo\u015F olamaz." });
     }
@@ -3303,7 +3658,7 @@ app.post("/api/generate-test-cases", async (req, res) => {
     const normalizeReqId = (id) => String(id || "").trim().replace(/^[\[\(]+/, "").replace(/[\]\)\.\:\,\-]+$/, "").trim();
     console.log(`[Generate Pipeline] Phase 1: Extracting all requirements from text (${requirementText.length} chars)...`);
     let rawRequirements = extractAllRequirementsFromDocument(requirementText, isTurkish);
-    if ((!Array.isArray(rawRequirements) || rawRequirements.length === 0) && !isAllAIQuotaExhausted()) {
+    if ((!Array.isArray(rawRequirements) || rawRequirements.length === 0) && (usingTTLLM || !isAllAIQuotaExhausted())) {
       try {
         const extractSystemPrompt = `You are a Senior Principal Requirement Analyst and ISTQB Test Architect. Extract all requirements into JSON. IMPORTANT: Keep each section or main requirement as a UNIFIED WHOLE. Do NOT split sub-bullet points or explanatory items into separate micro-requirements; group all explanatory sub-items under their parent requirement's full description!`;
         const extractResponse = await generateUnifiedAI({
@@ -3312,12 +3667,16 @@ app.post("/api/generate-test-cases", async (req, res) => {
 
 ${requirementText}`,
           temperature: 0.1,
-          timeoutMs: 8e3
+          timeoutMs: 8e3,
+          llmSettings
         });
         const parsed = extractAndParseJson(extractResponse.text, []);
         const list = Array.isArray(parsed) ? parsed : parsed.requirements || parsed.items || [];
         if (list.length > 0) rawRequirements = list;
       } catch (parseErr) {
+        if (ttExplicitOnly && parseErr?.isTTLLMExplicitError) {
+          throw parseErr;
+        }
         console.info("[Generate Pipeline] AI Phase 1 skipped, using structural extraction");
       }
     }
@@ -3363,7 +3722,7 @@ ${requirementText}`,
     }
     console.log(`[Generate Pipeline] Extracted ${cleanedRequirements.length} requirements. Starting Phase 2 (Test Generation)...`);
     let allGeneratedTestCases = [];
-    if (isAllAIQuotaExhausted()) {
+    if (!usingTTLLM && isAllAIQuotaExhausted()) {
       console.info(
         `[Generate Pipeline] AI quota limit active. Generating full ISTQB test suite for all ${cleanedRequirements.length} requirements via Synthesis Engine...`
       );
@@ -3413,7 +3772,7 @@ You MUST detect EVERY explicit prohibition, business rule, or constraint in the 
 ${corporateRulesPrompt}${customInstructionsPrompt}`;
       const batchOutputs = await Promise.all(
         reqChunks.map(async (chunk, chunkIdx) => {
-          if (isAllAIQuotaExhausted()) {
+          if (!usingTTLLM && isAllAIQuotaExhausted()) {
             return chunk.flatMap(
               (req2, idx) => generateDeterministicTestCasesForReq(req2, chunkIdx * CHUNK_SIZE + idx, config, isTurkish)
             );
@@ -3434,7 +3793,8 @@ ${corporateRulesPrompt}${customInstructionsPrompt}`;
 Gereksinimler:
 ${JSON.stringify(chunk, null, 2)}`,
               temperature: 0.25,
-              timeoutMs: 6e3,
+              timeoutMs: 15e3,
+              llmSettings,
               geminiSchema: {
                 type: Type2.ARRAY,
                 items: {
@@ -3466,6 +3826,9 @@ ${JSON.stringify(chunk, null, 2)}`,
               (req2, idx) => generateDeterministicTestCasesForReq(req2, chunkIdx * CHUNK_SIZE + idx, config, isTurkish)
             );
           } catch (err) {
+            if (ttExplicitOnly && err?.isTTLLMExplicitError) {
+              throw err;
+            }
             console.info(
               `[Generate Pipeline] Chunk ${chunkIdx + 1}: AI unavailable (${err?.message || "quota limit"}), using ISTQB synthesis.`
             );
@@ -3667,6 +4030,12 @@ ${JSON.stringify(chunk, null, 2)}`,
     }
     res.json(result);
   } catch (error) {
+    if (error?.isTTLLMExplicitError) {
+      console.error("[Generate Pipeline] Explicit TT LLM error:", error.message);
+      return res.status(502).json({
+        error: error.message
+      });
+    }
     console.info("[Generate Pipeline] Unexpected exception caught, applying emergency synthesis fallback:", error?.message || error);
     try {
       const isTurkish = req.body?.config?.language !== "en";
@@ -3747,6 +4116,9 @@ app.post("/api/refine-test-cases", async (req, res) => {
   const reqItem = req.body?.requirementItem || { id: "REQ-01", title: "Gereksinim", category: "Genel" };
   const promptInstruction = req.body?.promptInstruction || "";
   const isTurkish = req.body?.language !== "en";
+  const llmSettings = req.body?.llmSettings;
+  const usingTTLLM = isTTLLMActive(llmSettings);
+  const ttExplicitOnly = usingTTLLM && !resolveTTLLMConfig(llmSettings?.ttLlm).fallbackToDefault;
   const makeFallbackCase = () => ({
     id: `TC-${reqItem.id || "REQ"}-03`,
     reqId: reqItem.id || "REQ-01",
@@ -3773,7 +4145,7 @@ app.post("/api/refine-test-cases", async (req, res) => {
     executionType: "Manuel",
     severity: "Y\xFCksek"
   });
-  if (isAllAIQuotaExhausted()) {
+  if (!usingTTLLM && isAllAIQuotaExhausted()) {
     console.info("[Refine Pipeline] AI quota limit active. Producing instant ISTQB refinement.");
     const fallbackCase = makeFallbackCase();
     const allReqs = req.body?.allRequirements || (reqItem ? [reqItem] : []);
@@ -3800,6 +4172,7 @@ app.post("/api/refine-test-cases", async (req, res) => {
   try {
     const { existingTestCases } = req.body;
     const response = await generateUnifiedAI({
+      llmSettings,
       systemPrompt: `You are an expert QA Engineer. Return ONLY valid JSON with a "newTestCases" array. Do NOT include markdown code blocks, explanations, or greeting text.`,
       userPrompt: `Requirement: ${JSON.stringify(reqItem)}
 Existing Test Cases: ${JSON.stringify(existingTestCases || [])}
@@ -3911,6 +4284,9 @@ OUTPUT FORMAT:
       recommendations: dynamicRecommendations
     });
   } catch (error) {
+    if (ttExplicitOnly && error?.isTTLLMExplicitError) {
+      return res.status(502).json({ error: error.message });
+    }
     console.info("[Refine Pipeline] AI call unavailable, using ISTQB synthesis:", error?.message || error);
     const fallbackCase = makeFallbackCase();
     const allReqs = req.body?.allRequirements || (reqItem ? [reqItem] : []);
@@ -4256,8 +4632,9 @@ SECURITY: Unauthorized attempts must be logged with timestamp and user context.`
 }
 app.post("/api/static-test-requirements", async (req, res) => {
   try {
-    const { requirements: inputReqs, requirementText, language = "tr" } = req.body;
+    const { requirements: inputReqs, requirementText, language = "tr", llmSettings } = req.body;
     const isTurkish = language !== "en";
+    const usingTTLLM = isTTLLMActive(llmSettings);
     let requirementsToEvaluate = [];
     if (requirementText && typeof requirementText === "string" && requirementText.trim()) {
       requirementsToEvaluate = makeRequirementIdsUnique(extractAllRequirementsFromDocument(requirementText, isTurkish));
@@ -4267,7 +4644,7 @@ app.post("/api/static-test-requirements", async (req, res) => {
       return res.status(400).json({ error: "Analiz edilecek gereksinim metni veya listesi bulunamad\u0131." });
     }
     const deterministicResult = evaluateStaticTestingDeterministic(requirementsToEvaluate, isTurkish);
-    if (!isAllAIQuotaExhausted()) {
+    if (usingTTLLM || !isAllAIQuotaExhausted()) {
       try {
         console.log(`[Static Test Pipeline] Analyzing ${requirementsToEvaluate.length} requirements via AI Quality Gate Engine...`);
         const targetReqs = requirementsToEvaluate.slice(0, 4).map((r) => ({
@@ -4277,6 +4654,7 @@ app.post("/api/static-test-requirements", async (req, res) => {
           category: r.category || "Genel"
         }));
         const aiPromise = generateUnifiedAI({
+          llmSettings,
           systemPrompt: `You are a Principal Software Quality Assurance Architect & ISTQB Expert specializing in Static Testing of Requirements (IEEE 830, ISO/IEC/IEEE 29148).
 Perform systematic static testing of the supplied requirements BEFORE test design starts.
 NOTE: Each requirement provided represents a UNIFIED REQUIREMENT that may contain multiple explanatory bullet points and sub-rules in its full description. Evaluate the requirement as a whole.
@@ -4325,10 +4703,11 @@ ${JSON.stringify(targetReqs, null, 2)}`,
           temperature: 0.2,
           timeoutMs: 8e3
         });
+        const staticWaitCapMs = usingTTLLM ? (resolveTTLLMConfig(llmSettings?.ttLlm).timeoutMs || 3e4) + 500 : 8500;
         const aiResponse = await Promise.race([
           aiPromise,
           new Promise(
-            (resolve) => setTimeout(() => resolve(null), 8500)
+            (resolve) => setTimeout(() => resolve(null), staticWaitCapMs)
           )
         ]);
         if (aiResponse && aiResponse.text) {
@@ -4422,7 +4801,8 @@ app.post("/api/generate-from-diagram", async (req, res) => {
       diagramFileName,
       coverageStrategy = "branch",
       corporateRules = [],
-      config = {}
+      config = {},
+      llmSettings
     } = req.body || {};
     const hasText = typeof diagramText === "string" && diagramText.trim().length > 0;
     const hasImage = typeof diagramImageBase64 === "string" && diagramImageBase64.trim().length > 0;
@@ -4441,6 +4821,7 @@ app.post("/api/generate-from-diagram", async (req, res) => {
       corporateRules,
       config,
       isTurkish,
+      llmSettings,
       callOpenRouterFallback: ({ systemPrompt, userPrompt, timeoutMs }) => callOpenRouterWithFallback({ systemPrompt, userPrompt, timeoutMs }),
       isAllQuotaExhausted: isAllAIQuotaExhausted,
       isGeminiQuotaExhausted,
@@ -4451,7 +4832,7 @@ app.post("/api/generate-from-diagram", async (req, res) => {
   } catch (error) {
     console.error("[Diagram Generate Error]", error);
     res.status(500).json({
-      error: "S\xFCre\xE7 diyagram\u0131 analiz edilip test case \xFCretilirken bir sunucu hatas\u0131 olu\u015Ftu.",
+      error: error?.message || "S\xFCre\xE7 diyagram\u0131 analiz edilip test case \xFCretilirken bir sunucu hatas\u0131 olu\u015Ftu.",
       details: error?.message
     });
   }

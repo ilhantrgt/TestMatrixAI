@@ -539,11 +539,11 @@ async function generateUnifiedAI({
       return { text: res.text, provider: 'tt_llm', model: res.modelUsed };
     } catch (ttErr: any) {
       if (!resolvedTT.fallbackToDefault) {
-        const err = new Error(ttErr?.message || 'TT LLM bağlantı hatası.');
+        const err = new Error(ttErr?.message || 'Kurumsal LLM bağlantı hatası.');
         (err as any).isTTLLMExplicitError = true;
         throw err;
       }
-      console.info('[AI Pipeline] TT LLM unavailable, falling back to default AI pool:', ttErr?.message || ttErr);
+      console.info('[AI Pipeline] Kurumsal LLM unavailable, falling back to default AI pool:', ttErr?.message || ttErr);
     }
   }
 
@@ -736,7 +736,7 @@ app.post('/api/llm/test-connection', async (req, res) => {
     return res.json({
       ok: false,
       latencyMs: Date.now() - startedAt,
-      error: err?.message || 'TT LLM bağlantı testi başarısız oldu.',
+      error: err?.message || 'Kurumsal LLM bağlantı testi başarısız oldu.',
     });
   }
 });
